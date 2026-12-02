@@ -19,6 +19,25 @@ llama.cpp option, and its speed. Apollo is the manager around it:
 Apollo uses llama-server's router mode: `llama-server` serves every model, starting one process per model as needed.
 Ollama (https://github.com/ollama/ollama) served as the documented example of what such a tool should do.
 
+## Defaults
+
+Apollo gives llama-server these settings for every model; `[defaults]` in config.toml goes over them. Each was measured
+on an RTX 2060 (6 GB) with Qwen3.6-35B-A3B against Ollama running the same model with the same test:
+
+| Setting | Why |
+|---|---|
+| `parallel = 1` | one conversation slot: it gets the whole window and its own prompt cache |
+| `no-mmproj-offload = true` | the vision encoder runs on the CPU; on the GPU it takes ~1 GB that llama-server's fitting otherwise gives to the model: writing went from 21 to 32 tokens/s, and an image turn took no longer overall |
+| `spec-draft-backend-sampling = true` | drafted tokens are sampled on the GPU |
+| `spec-draft-n-max = 2` | for models that draft (an MTP head): 2 wrote fastest of 2, 3 and 4 |
+
+With them, through each one's API, same model (Q4_K_M with its MTP head), same prompts, 64k window:
+
+| | Ollama 0.40.19 | Apollo (llama.cpp b12911) |
+|---|---|---|
+| reading a 23k-token prompt | 189 tokens/s | 250 tokens/s |
+| writing (long prompt / code / tool call / image) | 25.4 / 26.6 / 30.5 / 27.6 tokens/s | 29.9 / 29.3 / 31.7 / 29.1 tokens/s |
+
 ## Use
 
 ```sh

@@ -345,7 +345,7 @@ fn pull(paths: &Paths, cfg: &Config, spec: &str, vision: bool, mtp: bool) -> Res
     }
     let names = files_all(&repo, token.as_deref());
     let offered = |kind: &str| names.iter().any(|f| f.rsplit('/').next().unwrap_or(f).to_lowercase().starts_with(if kind == "mtp" { "mtp-" } else { kind }));
-    let have = s.models(true)?.into_iter().find(|m| m.id.eq_ignore_ascii_case(&id) && m.status.value != "incomplete" && m.status.value != "downloading");
+    let have = s.models(true)?.into_iter().find(|m| same_model(&m.id, &id) && m.status.value != "incomplete" && m.status.value != "downloading");
     let complete = have.as_ref().is_some_and(|m| sidecars.iter().all(|k| m.sidecars.iter().any(|x| x == k) || !offered(k)));
     if complete {
         println!("{id} is already downloaded; looking up its settings again.");
@@ -354,7 +354,7 @@ fn pull(paths: &Paths, cfg: &Config, spec: &str, vision: bool, mtp: bool) -> Res
         println!("Downloading {id}{}...", if extras.is_empty() { String::new() } else { format!(" with its {}", extras.join(" and ")) });
         s.download(&id, &sidecars)?;
     }
-    let got = s.models(true)?.into_iter().find(|m| m.id.eq_ignore_ascii_case(&id));
+    let got = s.models(true)?.into_iter().find(|m| same_model(&m.id, &id));
     let Some(m) = got else { bail!("the download finished, but the server doesn't list {id}") };
 
     println!("Looking up recommended settings...");
@@ -372,6 +372,13 @@ fn pull(paths: &Paths, cfg: &Config, spec: &str, vision: bool, mtp: bool) -> Res
     let with: Vec<&str> = [("mmproj", "vision"), ("mtp", "an MTP head")].iter().filter(|(k, _)| m.sidecars.iter().any(|x| x == k)).map(|(_, n)| *n).collect();
     println!("{} is ready{}.", m.id, if with.is_empty() { String::new() } else { format!(", with {}", with.join(" and ")) });
     show(paths, cfg, &m.id)
+}
+
+/// Whether the server's name for a model is the one pulled: it shortens some quantization names (UD-Q4_K_M to Q4_K_M).
+fn same_model(listed: &str, pulled: &str) -> bool {
+    let (Some((r1, q1)), Some((r2, q2))) = (listed.split_once(':'), pulled.split_once(':')) else { return listed.eq_ignore_ascii_case(pulled) };
+    let (q1, q2) = (q1.to_lowercase(), q2.to_lowercase());
+    r1.eq_ignore_ascii_case(r2) && (q1 == q2 || q2.trim_start_matches("ud-") == q1)
 }
 
 /// Every file name in a repository (empty when it can't be listed).
@@ -442,6 +449,14 @@ fn remove(paths: &Paths, cfg: &Config, name: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_servers_shortened_names_are_the_same_model() {
+        assert!(same_model("unsloth/Qwen3.6-35B-A3B-MTP-GGUF:Q4_K_M", "unsloth/Qwen3.6-35B-A3B-MTP-GGUF:UD-Q4_K_M"));
+        assert!(same_model("a/b:Q8_0", "A/B:q8_0"));
+        assert!(!same_model("a/b:Q4_K_M", "a/b:UD-Q4_K_XL"));
+        assert!(!same_model("a/c:Q4_K_M", "a/b:Q4_K_M"));
+    }
 
     #[test]
     fn quantizations_are_read_from_file_names() {

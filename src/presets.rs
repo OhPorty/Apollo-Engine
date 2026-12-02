@@ -152,9 +152,31 @@ pub fn effective(cfg: &Config, records: &Records, id: &str) -> BTreeMap<String, 
     s
 }
 
-/// The preset file for llama-server, from the person's defaults and each model's settings.
+/// Apollo's own settings for every model, chosen for one person's machine and measured against Ollama on the same
+/// models (see README): the person's [defaults] in config.toml go over them.
+pub const BUILT_IN: &[(&str, &str, &str)] = &[
+    // One conversation at a time: it gets the whole window, and the prompt cache stays its own.
+    ("parallel", "1", "one conversation slot"),
+    // The vision encoder runs on the CPU. On the GPU it takes ~1 GB that llama-server's fitting otherwise gives to the
+    // model itself; measured: writing 21 -> 32 tokens/s, an image turn no slower overall.
+    ("no-mmproj-offload", "true", "vision encoder on the CPU"),
+    // Drafted tokens are sampled on the GPU (as Ollama does).
+    ("spec-draft-backend-sampling", "true", "draft sampling on the GPU"),
+    // For models that draft (an MTP head, say): 2 tokens per step. Measured with 2, 3 and 4: 2 wrote fastest overall
+    // (32 tokens/s); 4 lost a fifth on code, where more drafts are rejected.
+    ("spec-draft-n-max", "2", "two drafted tokens per step"),
+];
+
+/// The preset file for llama-server, from Apollo's defaults, the person's, and each model's settings.
 pub fn write(paths: &Paths, cfg: &Config, records: &Records) -> Result<()> {
     let mut ini = String::from("; Written by apollo from config.toml and models.toml; changes here are overwritten.\nversion = 1\n\n[*]\n");
+    for (k, v, _) in BUILT_IN {
+        // A setting of the person's replaces Apollo's, also when they write it the other way round (mmproj-offload).
+        let other = k.strip_prefix("no-").map(str::to_string).unwrap_or_else(|| format!("no-{k}"));
+        if !cfg.defaults.contains_key(*k) && !cfg.defaults.contains_key(&other) {
+            writeln!(ini, "{k} = {v}")?;
+        }
+    }
     for (k, v) in &cfg.defaults {
         writeln!(ini, "{k} = {}", ini_value(v))?;
     }
