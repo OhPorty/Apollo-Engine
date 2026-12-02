@@ -1,0 +1,139 @@
+// Reading the metadata at the start of a GGUF file (the key/value pairs before the tensors), without loading the model.
+
+use anyhow::{Result, bail};
+use std::collections::BTreeMap;
+use std::io::{BufReader, Read};
+use std::path::Path;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Value {
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    Str(String),
+    /// Arrays are skipped over; only their length is kept.
+    Array(u64),
+}
+
+impl Value {
+    pub fn as_int(&self) -> Option<i64> {
+        match self {
+            Value::Int(i) => Some(*i),
+            _ => None,
+        }
+    }
+}
+
+pub fn metadata(path: &Path) -> Result<BTreeMap<String, Value>> {
+    let mut r = BufReader::with_capacity(1 << 20, std::fs::File::open(path)?);
+    let mut magic = [0u8; 4];
+    r.read_exact(&mut magic)?;
+    if &magic != b"GGUF" {
+        bail!("{} isn't a GGUF file", path.display());
+    }
+    let version = u32_(&mut r)?;
+    if version < 2 {
+        bail!("GGUF version {version} is too old");
+    }
+    let _tensors = u64_(&mut r)?;
+    let count = u64_(&mut r)?;
+    let mut out = BTreeMap::new();
+    for _ in 0..count {
+        let key = string(&mut r)?;
+        let kind = u32_(&mut r)?;
+        out.insert(key, value(&mut r, kind)?);
+    }
+    Ok(out)
+}
+
+fn value(r: &mut impl Read, kind: u32) -> Result<Value> {
+    Ok(match kind {
+        0 => Value::Int(byte(r)? as i64),
+        1 => Value::Int(byte(r)? as i8 as i64),
+        2 => Value::Int(u16::from_le_bytes(bytes(r)?) as i64),
+        3 => Value::Int(i16::from_le_bytes(bytes(r)?) as i64),
+        4 => Value::Int(u32_(r)? as i64),
+        5 => Value::Int(i32::from_le_bytes(bytes(r)?) as i64),
+        6 => Value::Float(f32::from_le_bytes(bytes(r)?) as f64),
+        7 => Value::Bool(byte(r)? != 0),
+        8 => Value::Str(string(r)?),
+        9 => {
+            let inner = u32_(r)?;
+            let n = u64_(r)?;
+            for _ in 0..n {
+                value(r, inner)?;
+            }
+            Value::Array(n)
+        }
+        10 => Value::Int(u64_(r)? as i64),
+        11 => Value::Int(i64::from_le_bytes(bytes(r)?)),
+        12 => Value::Float(f64::from_le_bytes(bytes(r)?)),
+        other => bail!("unknown GGUF value type {other}"),
+    })
+}
+
+fn bytes<const N: usize>(r: &mut impl Read) -> Result<[u8; N]> {
+    let mut b = [0u8; N];
+    r.read_exact(&mut b)?;
+    Ok(b)
+}
+fn byte(r: &mut impl Read) -> Result<u8> {
+    Ok(bytes::<1>(r)?[0])
+}
+fn u32_(r: &mut impl Read) -> Result<u32> {
+    Ok(u32::from_le_bytes(bytes(r)?))
+}
+fn u64_(r: &mut impl Read) -> Result<u64> {
+    Ok(u64::from_le_bytes(bytes(r)?))
+}
+fn string(r: &mut impl Read) -> Result<String> {
+    let n = u64_(r)?;
+    if n > 1 << 30 {
+        bail!("a GGUF string of {n} bytes: the file is damaged");
+    }
+    let mut b = vec![0u8; n as usize];
+    r.read_exact(&mut b)?;
+    Ok(String::from_utf8_lossy(&b).into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn reads_keys_of_every_kind_and_skips_arrays() {
+        let mut f = Vec::new();
+        f.extend(b"GGUF");
+        f.extend(3u32.to_le_bytes());
+        f.extend(0u64.to_le_bytes());
+        f.extend(4u64.to_le_bytes());
+        let key = |f: &mut Vec<u8>, k: &str| {
+            f.extend((k.len() as u64).to_le_bytes());
+            f.extend(k.as_bytes());
+        };
+        key(&mut f, "general.architecture");
+        f.extend(8u32.to_le_bytes());
+        key(&mut f, "qwen35moe");
+        key(&mut f, "tokenizer.ggml.tokens");
+        f.extend(9u32.to_le_bytes());
+        f.extend(8u32.to_le_bytes());
+        f.extend(2u64.to_le_bytes());
+        key(&mut f, "a");
+        key(&mut f, "bc");
+        key(&mut f, "qwen35moe.nextn_predict_layers");
+        f.extend(4u32.to_le_bytes());
+        f.extend(1u32.to_le_bytes());
+        key(&mut f, "general.sampling.temp");
+        f.extend(6u32.to_le_bytes());
+        f.extend(0.5f32.to_le_bytes());
+        let path = std::env::temp_dir().join(format!("apollo-gguf-{}.gguf", std::process::id()));
+        std::fs::File::create(&path).unwrap().write_all(&f).unwrap();
+        let m = metadata(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(m["general.architecture"], Value::Str("qwen35moe".into()));
+        assert_eq!(m["tokenizer.ggml.tokens"], Value::Array(2));
+        assert_eq!(m["qwen35moe.nextn_predict_layers"].as_int(), Some(1));
+        assert_eq!(m["general.sampling.temp"], Value::Float(0.5));
+    }
+}

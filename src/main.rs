@@ -3,6 +3,7 @@
 mod config;
 mod daemon;
 mod engine;
+mod gguf;
 mod paths;
 mod presets;
 mod server;
@@ -34,13 +35,16 @@ enum Cmd {
     Stop,
     /// Whether the server runs, with which llama.cpp build, and which models are loaded
     Status,
-    /// Download a model from Hugging Face with its vision projector, and look up its recommended settings
+    /// Download a model from Hugging Face with its vision projector and MTP head, and look up its recommended settings
     Pull {
         /// owner/repo, or owner/repo:QUANT (e.g. unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q4_K_XL)
         model: String,
         /// Don't download the vision projector
-        #[arg(long)]
+        #[arg(long, alias = "novision")]
         no_vision: bool,
+        /// Don't download or use a multi-token prediction (MTP) head for faster writing
+        #[arg(long, alias = "nomtp")]
+        no_mtp: bool,
     },
     /// List downloaded models
     List,
@@ -98,7 +102,7 @@ fn run() -> Result<()> {
         Cmd::Serve { foreground: false } => daemon::start(&paths, &cfg),
         Cmd::Stop => daemon::stop(&paths),
         Cmd::Status => status(&paths, &cfg),
-        Cmd::Pull { model, no_vision } => pull(&paths, &cfg, &model, !no_vision),
+        Cmd::Pull { model, no_vision, no_mtp } => pull(&paths, &cfg, &model, !no_vision, !no_mtp),
         Cmd::List => list(&paths, &cfg, false),
         Cmd::Ps => list(&paths, &cfg, true),
         Cmd::Show { model } => show(&paths, &cfg, &model),
@@ -281,10 +285,29 @@ fn model_size(paths: &Paths, id: &str) -> u64 {
     total
 }
 
+/// The model's own file (the first part of a split one), not its sidecars.
+fn model_file(paths: &Paths, id: &str) -> Option<std::path::PathBuf> {
+    let (repo, quant) = id.split_once(':')?;
+    let dir = paths.cache.join(format!("models--{}", repo.replace('/', "--"))).join("snapshots");
+    let quant = quant.to_lowercase();
+    let mut found: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .flat_map(|snap| std::fs::read_dir(snap.path()).into_iter().flatten().flatten())
+        .map(|f| f.path())
+        .filter(|p| {
+            let n = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+            n.ends_with(".gguf") && n.contains(&quant) && !n.starts_with("mmproj") && !n.starts_with("mtp")
+        })
+        .collect();
+    found.sort();
+    found.into_iter().next()
+}
+
 /// Quantizations to pick, in order, when none is named: the usual balance of size and quality.
 const PREFERRED: [&str; 7] = ["Q4_K_M", "UD-Q4_K_XL", "Q4_K_S", "IQ4_XS", "Q4_0", "Q5_K_M", "Q8_0"];
 
-fn pull(paths: &Paths, cfg: &Config, spec: &str, vision: bool) -> Result<()> {
+fn pull(paths: &Paths, cfg: &Config, spec: &str, vision: bool, mtp: bool) -> Result<()> {
     let (repo, quant) = match spec.split_once(':') {
         Some((r, q)) => (r.to_string(), Some(q.to_string())),
         None => (spec.to_string(), None),
@@ -312,20 +335,53 @@ fn pull(paths: &Paths, cfg: &Config, spec: &str, vision: bool) -> Result<()> {
     };
     let id = format!("{repo}:{quant}");
     let s = connect(paths, cfg)?;
-    println!("Downloading {id}{}...", if vision { " with its vision projector, if it has one" } else { "" });
-    s.download(&id, if vision { &["mmproj"] } else { &[] })?;
+    // The sidecars wanted, and which of them the repository has (llama.cpp's names: mmproj*, mtp-*).
+    let mut sidecars: Vec<&str> = vec![];
+    if vision {
+        sidecars.push("mmproj");
+    }
+    if mtp {
+        sidecars.push("mtp");
+    }
+    let names = files_all(&repo, token.as_deref());
+    let offered = |kind: &str| names.iter().any(|f| f.rsplit('/').next().unwrap_or(f).to_lowercase().starts_with(if kind == "mtp" { "mtp-" } else { kind }));
+    let have = s.models(true)?.into_iter().find(|m| m.id.eq_ignore_ascii_case(&id) && m.status.value != "incomplete" && m.status.value != "downloading");
+    let complete = have.as_ref().is_some_and(|m| sidecars.iter().all(|k| m.sidecars.iter().any(|x| x == k) || !offered(k)));
+    if complete {
+        println!("{id} is already downloaded; looking up its settings again.");
+    } else {
+        let extras: Vec<&str> = sidecars.iter().filter(|k| offered(k)).map(|k| if *k == "mtp" { "MTP head" } else { "vision projector" }).collect();
+        println!("Downloading {id}{}...", if extras.is_empty() { String::new() } else { format!(" with its {}", extras.join(" and ")) });
+        s.download(&id, &sidecars)?;
+    }
     let got = s.models(true)?.into_iter().find(|m| m.id.eq_ignore_ascii_case(&id));
     let Some(m) = got else { bail!("the download finished, but the server doesn't list {id}") };
 
     println!("Looking up recommended settings...");
-    let rec = presets::recommend(&repo, token.as_deref());
+    let mut rec = presets::recommend(&repo, token.as_deref());
+    if mtp {
+        let sidecar = m.sidecars.iter().any(|x| x == "mtp");
+        let built_in = model_file(paths, &m.id).map(|f| presets::mtp_layers(&f)).unwrap_or(0);
+        presets::use_mtp(&mut rec, sidecar, built_in);
+    }
     let mut records = Records::load(paths)?;
     records.models.insert(m.id.clone(), rec);
     records.save(paths)?;
     presets::write(paths, cfg, &records)?;
     s.models(true)?;
-    println!("{} is ready{}.", m.id, if m.sidecars.iter().any(|x| x == "mmproj") { ", with vision" } else { "" });
+    let with: Vec<&str> = [("mmproj", "vision"), ("mtp", "an MTP head")].iter().filter(|(k, _)| m.sidecars.iter().any(|x| x == k)).map(|(_, n)| *n).collect();
+    println!("{} is ready{}.", m.id, if with.is_empty() { String::new() } else { format!(", with {}", with.join(" and ")) });
     show(paths, cfg, &m.id)
+}
+
+/// Every file name in a repository (empty when it can't be listed).
+fn files_all(repo: &str, token: Option<&str>) -> Vec<String> {
+    let Ok(client) = util::http() else { return vec![] };
+    let mut req = client.get(format!("https://huggingface.co/api/models/{repo}/tree/main?recursive=true"));
+    if let Some(t) = token {
+        req = req.bearer_auth(t);
+    }
+    req.send().ok().and_then(|r| r.json::<Vec<serde_json::Value>>().ok()).unwrap_or_default().iter().filter_map(|f| f["path"].as_str().map(str::to_string)).collect()
 }
 
 /// The GGUF files of a repository with their sizes, vision projectors left out.

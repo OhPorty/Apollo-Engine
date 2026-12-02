@@ -9,7 +9,7 @@ llama.cpp option, and its speed. Apollo is the manager around it:
 - **Models load and unload themselves:** a model loads when a request names it and is unloaded completely after it has
   been idle (5 minutes by default). Only one model is loaded at a time unless you allow more.
 - **Plug and play:** `apollo pull owner/repo` downloads a GGUF model from Hugging Face, with its vision projector when it
-  has one, and looks up its recommended settings: the sampling in the model's `generation_config.json`, and for model
+  has one, and its multi-token prediction (MTP) head when it has one (switched on, for faster writing), and looks up its recommended settings: the sampling in the model's `generation_config.json`, and for model
   families whose makers document more, those settings (see `src/catalog.toml`, each entry with its source). Anything
   undocumented is left to llama.cpp's defaults and the settings in the model file itself.
 - **An engine you can update:** `apollo engine update` installs the newest official llama.cpp release built for your
@@ -37,7 +37,7 @@ Then point any OpenAI-compatible client at `http://127.0.0.1:11435/v1`, with the
 | `apollo serve [--foreground]` | start the server (in the background, or in the foreground for systemd) |
 | `apollo stop` | stop it and unload every model |
 | `apollo status` | the llama.cpp build in use, the server, loaded models |
-| `apollo pull owner/repo[:QUANT] [--no-vision]` | download a model, with its vision projector |
+| `apollo pull owner/repo[:QUANT] [--no-vision] [--no-mtp]` | download a model, with its vision projector and MTP head; running it again on a downloaded model refreshes its settings |
 | `apollo list` / `apollo ps` | downloaded / loaded models |
 | `apollo show <model>` | files, settings and their sources |
 | `apollo load <model>` / `apollo unload <model>` | load now / unload now |

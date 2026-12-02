@@ -94,6 +94,26 @@ pub fn recommend(repo: &str, token: Option<&str>) -> Record {
     rec
 }
 
+/// The multi-token prediction layers built into a model file (0 when it has none or can't be read).
+pub fn mtp_layers(path: &std::path::Path) -> i64 {
+    let Ok(meta) = crate::gguf::metadata(path) else { return 0 };
+    meta.iter().find(|(k, _)| k.ends_with(".nextn_predict_layers")).and_then(|(_, v)| v.as_int()).unwrap_or(0)
+}
+
+/// An MTP head, as a sidecar file or built into the model, drafts tokens for faster writing; llama-server only uses it
+/// when told to.
+pub fn use_mtp(rec: &mut Record, sidecar: bool, built_in: i64) {
+    if rec.settings.contains_key("spec-type") || (!sidecar && built_in == 0) {
+        return;
+    }
+    rec.settings.insert("spec-type".into(), toml::Value::String("draft-mtp".into()));
+    rec.sources.push(if sidecar {
+        "spec-type: the repository has an MTP head, downloaded with the model".to_string()
+    } else {
+        format!("spec-type: the model file has an MTP head built in ({built_in} layer{})", if built_in == 1 { "" } else { "s" })
+    });
+}
+
 fn hf_info(repo: &str, token: Option<&str>) -> Result<serde_json::Value> {
     let mut req = crate::util::http()?.get(format!("https://huggingface.co/api/models/{repo}"));
     if let Some(t) = token {
@@ -178,6 +198,24 @@ mod tests {
         assert_eq!(ini_value(&toml::Value::Boolean(false)), "false");
         let kwargs: toml::Value = toml::from_str::<toml::Table>("k = { enable_thinking = true }").unwrap()["k"].clone();
         assert_eq!(ini_value(&kwargs), r#"{"enable_thinking":true}"#);
+    }
+
+    #[test]
+    fn an_mtp_head_is_used_only_when_there_is_one_and_never_over_a_setting() {
+        let mut none = Record::default();
+        use_mtp(&mut none, false, 0);
+        assert!(none.settings.is_empty());
+        let mut built_in = Record::default();
+        use_mtp(&mut built_in, false, 1);
+        assert_eq!(built_in.settings["spec-type"], toml::Value::String("draft-mtp".into()));
+        assert!(built_in.sources[0].contains("built in (1 layer)"));
+        let mut sidecar = Record::default();
+        use_mtp(&mut sidecar, true, 0);
+        assert!(sidecar.sources[0].contains("downloaded with the model"));
+        let mut set = Record::default();
+        set.settings.insert("spec-type".into(), toml::Value::String("ngram-simple".into()));
+        use_mtp(&mut set, true, 1);
+        assert_eq!(set.settings["spec-type"], toml::Value::String("ngram-simple".into()));
     }
 
     /// Reaches Hugging Face: run with `cargo test -- --ignored`.
