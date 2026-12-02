@@ -1,0 +1,404 @@
+// Apollo: bare llama.cpp with the conveniences of Ollama.
+
+mod config;
+mod daemon;
+mod engine;
+mod paths;
+mod presets;
+mod server;
+mod util;
+
+use anyhow::{Result, bail};
+use clap::{Parser, Subcommand};
+use config::Config;
+use paths::Paths;
+use presets::Records;
+use server::Server;
+
+#[derive(Parser)]
+#[command(name = "apollo", version, about = "Bare llama.cpp with the conveniences of Ollama", disable_help_subcommand = true)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Start the server in the background (models load when a request names them and unload when idle)
+    Serve {
+        /// Stay in the foreground (for systemd and the like)
+        #[arg(long)]
+        foreground: bool,
+    },
+    /// Stop the server and unload every model
+    Stop,
+    /// Whether the server runs, with which llama.cpp build, and which models are loaded
+    Status,
+    /// Download a model from Hugging Face with its vision projector, and look up its recommended settings
+    Pull {
+        /// owner/repo, or owner/repo:QUANT (e.g. unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q4_K_XL)
+        model: String,
+        /// Don't download the vision projector
+        #[arg(long)]
+        no_vision: bool,
+    },
+    /// List downloaded models
+    List,
+    /// List loaded models
+    Ps,
+    /// A model's files and settings, and where the settings come from
+    Show { model: String },
+    /// Load a model now, instead of on its first request
+    Load { model: String },
+    /// Unload a model from memory
+    Unload { model: String },
+    /// Delete a downloaded model
+    Rm { model: String },
+    /// Install, update, build or switch the llama.cpp build in use
+    Engine {
+        #[command(subcommand)]
+        cmd: EngineCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum EngineCmd {
+    /// Install the newest official llama.cpp build for this computer (or the release given) and use it
+    Update {
+        /// A release, e.g. b12911
+        #[arg(long)]
+        tag: Option<String>,
+    },
+    /// Build llama.cpp from source here, for exactly this GPU, and use it
+    Build {
+        #[arg(long)]
+        tag: Option<String>,
+    },
+    /// Installed builds
+    List,
+    /// Switch to an installed build
+    Use { tag: String },
+    /// Remove an installed build
+    Rm { tag: String },
+}
+
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("Error: {e:#}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<()> {
+    let cli = Cli::parse();
+    let paths = Paths::new()?;
+    let cfg = Config::load(&paths)?;
+    match cli.cmd {
+        Cmd::Serve { foreground: true } => daemon::run(&paths, &cfg),
+        Cmd::Serve { foreground: false } => daemon::start(&paths, &cfg),
+        Cmd::Stop => daemon::stop(&paths),
+        Cmd::Status => status(&paths, &cfg),
+        Cmd::Pull { model, no_vision } => pull(&paths, &cfg, &model, !no_vision),
+        Cmd::List => list(&paths, &cfg, false),
+        Cmd::Ps => list(&paths, &cfg, true),
+        Cmd::Show { model } => show(&paths, &cfg, &model),
+        Cmd::Load { model } => {
+            let s = connect(&paths, &cfg)?;
+            let id = resolve(&s, &model)?;
+            println!("Loading {id}...");
+            s.load(&id)?;
+            s.wait_loaded(&id)?;
+            println!("{id} is loaded.");
+            Ok(())
+        }
+        Cmd::Unload { model } => {
+            let s = connect(&paths, &cfg)?;
+            let id = resolve(&s, &model)?;
+            s.unload(&id)?;
+            s.wait_unloaded(&id)?;
+            println!("{id} is unloaded.");
+            Ok(())
+        }
+        Cmd::Rm { model } => remove(&paths, &cfg, &model),
+        Cmd::Engine { cmd } => match cmd {
+            EngineCmd::Update { tag } => {
+                let t = engine::update(&paths, &cfg, tag.as_deref())?;
+                println!("llama.cpp {t} is in use.{}", restart_note(&paths));
+                Ok(())
+            }
+            EngineCmd::Build { tag } => {
+                let t = engine::build(&paths, &cfg, tag.as_deref())?;
+                println!("llama.cpp {t} (built here) is in use.{}", restart_note(&paths));
+                Ok(())
+            }
+            EngineCmd::List => {
+                let cur = engine::current(&paths).map(|(_, t)| t);
+                let tags = engine::installed(&paths)?;
+                if tags.is_empty() {
+                    println!("No llama.cpp build is installed. Run `apollo engine update`.");
+                }
+                for t in tags {
+                    println!("{} {t}", if Some(&t) == cur.as_ref() { "*" } else { " " });
+                }
+                Ok(())
+            }
+            EngineCmd::Use { tag } => {
+                engine::switch(&paths, &tag)?;
+                println!("llama.cpp {tag} is in use.{}", restart_note(&paths));
+                Ok(())
+            }
+            EngineCmd::Rm { tag } => {
+                engine::remove(&paths, &tag)?;
+                println!("Removed {tag}.");
+                Ok(())
+            }
+        },
+    }
+}
+
+fn restart_note(paths: &Paths) -> &'static str {
+    if daemon::running(paths).is_some() { " Restart the server to use it: apollo stop, then apollo serve." } else { "" }
+}
+
+/// The running server, started first if it isn't running.
+fn connect(paths: &Paths, cfg: &Config) -> Result<Server> {
+    let s = Server::new(&cfg.base_url())?;
+    if daemon::running(paths).is_none() {
+        daemon::start(paths, cfg)?;
+    } else if !s.healthy() {
+        bail!("Apollo is running but doesn't answer at {}; see {}", cfg.base_url(), paths.logs.join("apollo.log").display());
+    }
+    Ok(s)
+}
+
+/// A model by its full name, or by a part of it that names just one.
+fn resolve(s: &Server, name: &str) -> Result<String> {
+    let models = s.models(false)?;
+    if let Some(m) = models.iter().find(|m| m.id.eq_ignore_ascii_case(name)) {
+        return Ok(m.id.clone());
+    }
+    let lower = name.to_lowercase();
+    let hits: Vec<&str> = models.iter().map(|m| m.id.as_str()).filter(|id| id.to_lowercase().contains(&lower)).collect();
+    match hits.as_slice() {
+        [one] => Ok(one.to_string()),
+        [] => bail!("no downloaded model is called {name:?}; see `apollo list`"),
+        many => bail!("{name:?} could be any of: {}", many.join(", ")),
+    }
+}
+
+fn status(paths: &Paths, cfg: &Config) -> Result<()> {
+    match engine::current(paths) {
+        Some((dir, tag)) => println!("llama.cpp build: {tag} ({})", dir.display()),
+        None => println!("llama.cpp build: none installed (run `apollo engine update`)"),
+    }
+    match daemon::running(paths) {
+        None => println!("Server: not running (start it with `apollo serve`)"),
+        Some(pid) => {
+            println!("Server: running (process {pid}) at {}, OpenAI-compatible API at {}/v1", cfg.base_url(), cfg.base_url());
+            let s = Server::new(&cfg.base_url())?;
+            let loaded: Vec<String> = s.models(false)?.into_iter().filter(|m| m.status.value != "unloaded").map(|m| format!("{} ({})", m.id, m.status.value)).collect();
+            println!("Loaded: {}", if loaded.is_empty() { "nothing".into() } else { loaded.join(", ") });
+        }
+    }
+    println!("Unloads after {} idle minutes; at most {} model(s) loaded at once. Settings: {}", cfg.idle_unload_minutes, cfg.models_max, paths.config.display());
+    Ok(())
+}
+
+fn list(paths: &Paths, cfg: &Config, loaded_only: bool) -> Result<()> {
+    let s = connect(paths, cfg)?;
+    let mut rows = vec![];
+    for m in s.models(true)? {
+        if loaded_only && m.status.value == "unloaded" {
+            continue;
+        }
+        let size = util::human_bytes(model_size(paths, &m.id));
+        let vision = m.sidecars.iter().any(|s| s == "mmproj")
+            || m.architecture.as_ref().and_then(|a| a["input_modalities"].as_array()).is_some_and(|i| i.iter().any(|v| v == "image"));
+        let state = if m.status.failed { format!("{} (last load failed)", m.status.value) } else { m.status.value.clone() };
+        let ctx = m.context_length.map(|c| format!("{}k ctx", c / 1024)).unwrap_or_default();
+        rows.push((m.id, size, format!("{:<6}  {ctx:>9}", if vision { "vision" } else { "" }), state));
+    }
+    if rows.is_empty() {
+        println!("{}", if loaded_only { "No model is loaded." } else { "No models yet. Download one with `apollo pull owner/repo`." });
+        return Ok(());
+    }
+    let w = rows.iter().map(|r| r.0.len()).max().unwrap_or(0);
+    for (id, size, vision, state) in rows {
+        println!("{id:<w$}  {size:>9}  {vision:<6}  {state}");
+    }
+    Ok(())
+}
+
+fn show(paths: &Paths, cfg: &Config, name: &str) -> Result<()> {
+    let s = connect(paths, cfg)?;
+    let id = resolve(&s, name)?;
+    let m = s.models(false)?.into_iter().find(|m| m.id == id).expect("resolved");
+    println!("{id}");
+    if let Some(p) = &m.path {
+        println!("  file:     {p}");
+    }
+    println!("  size:     {}", util::human_bytes(model_size(paths, &id)));
+    if let Some(c) = m.context_length {
+        println!("  context:  {c} tokens (the most the model takes; llama-server fits what memory allows)");
+    }
+    if !m.sidecars.is_empty() {
+        println!("  with:     {}", m.sidecars.join(", "));
+    }
+    println!("  state:    {}", m.status.value);
+    let records = Records::load(paths)?;
+    let settings = presets::effective(cfg, &records, &id);
+    if settings.is_empty() {
+        println!("  settings: llama.cpp's defaults and those in the model file");
+    } else {
+        println!("  settings:");
+        for (k, v) in &settings {
+            let mine = cfg.models.get(&id).is_some_and(|o| o.contains_key(k));
+            println!("    {k} = {v}{}", if mine { "   (yours, from config.toml)" } else { "" });
+        }
+    }
+    if let Some(r) = records.models.get(&id) {
+        for src in &r.sources {
+            println!("  from:     {src}");
+        }
+    }
+    Ok(())
+}
+
+/// The size on disk of a downloaded model (owner/repo:QUANT): its files in the cache, vision projector included.
+fn model_size(paths: &Paths, id: &str) -> u64 {
+    let Some((repo, quant)) = id.split_once(':') else { return 0 };
+    let dir = paths.cache.join(format!("models--{}", repo.replace('/', "--"))).join("snapshots");
+    let quant = quant.to_lowercase();
+    let mut total = 0;
+    for snap in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        for f in std::fs::read_dir(snap.path()).into_iter().flatten().flatten() {
+            let name = f.file_name().to_string_lossy().to_lowercase();
+            if name.ends_with(".gguf") && (name.contains(&quant) || name.starts_with("mmproj")) {
+                total += std::fs::metadata(f.path()).map(|m| m.len()).unwrap_or(0);
+            }
+        }
+    }
+    total
+}
+
+/// Quantizations to pick, in order, when none is named: the usual balance of size and quality.
+const PREFERRED: [&str; 7] = ["Q4_K_M", "UD-Q4_K_XL", "Q4_K_S", "IQ4_XS", "Q4_0", "Q5_K_M", "Q8_0"];
+
+fn pull(paths: &Paths, cfg: &Config, spec: &str, vision: bool) -> Result<()> {
+    let (repo, quant) = match spec.split_once(':') {
+        Some((r, q)) => (r.to_string(), Some(q.to_string())),
+        None => (spec.to_string(), None),
+    };
+    if repo.matches('/').count() != 1 {
+        bail!("give a Hugging Face repository as owner/repo, or owner/repo:QUANT");
+    }
+    let token = cfg.hf_token();
+    let files = hf_ggufs(&repo, token.as_deref())?;
+    let quants = quants(&files);
+    let others = |except: &str| quants.iter().filter(|(q, _)| q != except).map(|(q, s)| format!("{q} ({})", util::human_bytes(*s))).collect::<Vec<_>>().join(", ");
+    let quant = match quant {
+        Some(q) => {
+            if !files.iter().any(|(f, _)| f.to_lowercase().contains(&q.to_lowercase())) {
+                bail!("{repo} has no {q} file; it has: {}", others(""));
+            }
+            q
+        }
+        None => {
+            let pick = PREFERRED.iter().find(|p| quants.iter().any(|(q, _)| q.eq_ignore_ascii_case(p))).map(|s| s.to_string()).or_else(|| quants.first().map(|(q, _)| q.clone()));
+            let Some(q) = pick else { bail!("{repo} has no GGUF files") };
+            println!("No quantization named; taking {q}. Others: {}", others(&q));
+            q
+        }
+    };
+    let id = format!("{repo}:{quant}");
+    let s = connect(paths, cfg)?;
+    println!("Downloading {id}{}...", if vision { " with its vision projector, if it has one" } else { "" });
+    s.download(&id, if vision { &["mmproj"] } else { &[] })?;
+    let got = s.models(true)?.into_iter().find(|m| m.id.eq_ignore_ascii_case(&id));
+    let Some(m) = got else { bail!("the download finished, but the server doesn't list {id}") };
+
+    println!("Looking up recommended settings...");
+    let rec = presets::recommend(&repo, token.as_deref());
+    let mut records = Records::load(paths)?;
+    records.models.insert(m.id.clone(), rec);
+    records.save(paths)?;
+    presets::write(paths, cfg, &records)?;
+    s.models(true)?;
+    println!("{} is ready{}.", m.id, if m.sidecars.iter().any(|x| x == "mmproj") { ", with vision" } else { "" });
+    show(paths, cfg, &m.id)
+}
+
+/// The GGUF files of a repository with their sizes, vision projectors left out.
+fn hf_ggufs(repo: &str, token: Option<&str>) -> Result<Vec<(String, u64)>> {
+    let mut req = util::http()?.get(format!("https://huggingface.co/api/models/{repo}/tree/main?recursive=true"));
+    if let Some(t) = token {
+        req = req.bearer_auth(t);
+    }
+    let r = req.send()?;
+    match r.status().as_u16() {
+        401 | 403 => bail!("{repo} needs access: accept its terms on Hugging Face and set hf_token in config.toml"),
+        404 => bail!("there is no Hugging Face repository {repo}"),
+        _ => {}
+    }
+    let tree: Vec<serde_json::Value> = r.error_for_status()?.json()?;
+    Ok(tree
+        .iter()
+        .filter(|f| f["type"] == "file")
+        .filter_map(|f| Some((f["path"].as_str()?.to_string(), f["size"].as_u64().unwrap_or(0))))
+        .filter(|(p, _)| p.ends_with(".gguf") && !p.rsplit('/').next().unwrap_or(p).to_lowercase().starts_with("mmproj"))
+        .collect())
+}
+
+/// The quantization names in a repository's file names, with their total sizes (parts of a split file together).
+fn quants(files: &[(String, u64)]) -> Vec<(String, u64)> {
+    let re = regex::Regex::new(r"(?i)((?:UD-)?(?:I?Q\d(?:_[A-Z0-9]+)*|BF16|F16|F32|MXFP4(?:_MOE)?))(?:-\d{5}-of-\d{5})?\.gguf$").expect("valid");
+    let mut out: Vec<(String, u64)> = vec![];
+    for (f, size) in files {
+        let name = f.rsplit('/').next().unwrap_or(f);
+        let Some(c) = re.captures(name) else { continue };
+        let q = c[1].to_string();
+        match out.iter_mut().find(|(x, _)| x.eq_ignore_ascii_case(&q)) {
+            Some(e) => e.1 += size,
+            None => out.push((q, *size)),
+        }
+    }
+    out.sort_by_key(|(_, s)| *s);
+    out
+}
+
+fn remove(paths: &Paths, cfg: &Config, name: &str) -> Result<()> {
+    let s = connect(paths, cfg)?;
+    let id = resolve(&s, name)?;
+    if s.models(false)?.iter().any(|m| m.id == id && m.status.value != "unloaded") {
+        s.unload(&id)?;
+        s.wait_unloaded(&id)?;
+    }
+    s.delete(&id)?;
+    let mut records = Records::load(paths)?;
+    records.models.remove(&id);
+    records.save(paths)?;
+    presets::write(paths, cfg, &records)?;
+    s.models(true)?;
+    println!("Deleted {id}.");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quantizations_are_read_from_file_names() {
+        let files = vec![
+            ("Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf".to_string(), 10),
+            ("Qwen3.6-35B-A3B-Q8_0.gguf".to_string(), 30),
+            ("BF16/Qwen3.6-35B-A3B-BF16-00001-of-00002.gguf".to_string(), 40),
+            ("BF16/Qwen3.6-35B-A3B-BF16-00002-of-00002.gguf".to_string(), 20),
+            ("Qwen3.6-35B-A3B-MXFP4_MOE.gguf".to_string(), 15),
+            ("Qwen3.6-35B-A3B-UD-IQ2_XXS.gguf".to_string(), 5),
+            ("notes.gguf".to_string(), 1),
+        ];
+        let q = quants(&files);
+        assert_eq!(q, vec![("UD-IQ2_XXS".into(), 5), ("UD-Q4_K_XL".into(), 10), ("MXFP4_MOE".into(), 15), ("Q8_0".into(), 30), ("BF16".into(), 60)]);
+    }
+}

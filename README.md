@@ -1,0 +1,73 @@
+# Apollo
+
+Bare llama.cpp with the conveniences of Ollama.
+
+Your apps talk to llama.cpp's own `llama-server`, with nothing in between: the full OpenAI-compatible API, every
+llama.cpp option, and its speed. Apollo is the manager around it:
+
+- **Headless:** `apollo serve` starts the server in the background, `apollo stop` ends it.
+- **Models load and unload themselves:** a model loads when a request names it and is unloaded completely after it has
+  been idle (5 minutes by default). Only one model is loaded at a time unless you allow more.
+- **Plug and play:** `apollo pull owner/repo` downloads a GGUF model from Hugging Face, with its vision projector when it
+  has one, and looks up its recommended settings: the sampling in the model's `generation_config.json`, and for model
+  families whose makers document more, those settings (see `src/catalog.toml`, each entry with its source). Anything
+  undocumented is left to llama.cpp's defaults and the settings in the model file itself.
+- **An engine you can update:** `apollo engine update` installs the newest official llama.cpp release built for your
+  hardware, checks that it starts and sees your GPU before using it, and keeps earlier builds to switch back to.
+  `apollo engine build` compiles llama.cpp here instead, for exactly your GPU.
+
+Apollo uses llama-server's router mode: `llama-server` serves every model, starting one process per model as needed.
+Ollama (https://github.com/ollama/ollama) served as the documented example of what such a tool should do.
+
+## Use
+
+```sh
+apollo engine update                                       # install llama.cpp
+apollo serve                                               # start the server (http://127.0.0.1:11435)
+apollo pull unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q4_K_XL        # download a model (quantization optional)
+apollo list                                                # downloaded models
+apollo show qwen3.6                                        # a model's files and settings, and where they come from
+```
+
+Then point any OpenAI-compatible client at `http://127.0.0.1:11435/v1`, with the model's full name
+(`unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q4_K_XL`) as the model. llama-server's web interface is at `http://127.0.0.1:11435`.
+
+| Command | |
+|---|---|
+| `apollo serve [--foreground]` | start the server (in the background, or in the foreground for systemd) |
+| `apollo stop` | stop it and unload every model |
+| `apollo status` | the llama.cpp build in use, the server, loaded models |
+| `apollo pull owner/repo[:QUANT] [--no-vision]` | download a model, with its vision projector |
+| `apollo list` / `apollo ps` | downloaded / loaded models |
+| `apollo show <model>` | files, settings and their sources |
+| `apollo load <model>` / `apollo unload <model>` | load now / unload now |
+| `apollo rm <model>` | delete a downloaded model |
+| `apollo engine update [--tag bNNNN]` | install the newest (or a given) official llama.cpp build and use it |
+| `apollo engine build [--tag bNNNN]` | build llama.cpp from source for this GPU and use it |
+| `apollo engine list` / `use <build>` / `rm <build>` | installed builds; switch; remove |
+
+A model can be named by any part of its name that matches only one model (`apollo show qwen3.6`).
+
+## Files
+
+Everything lives in `~/.apollo` (or `$APOLLO_HOME`):
+
+| | |
+|---|---|
+| `config.toml` | your settings: port, idle time, how many models at once, a Hugging Face token, llama-server settings for every model (`[defaults]`) or for one (`[models."owner/repo:QUANT"]`). Written with explanations the first time, never rewritten. |
+| `models.toml` | the recommended settings Apollo found for each model, with their sources |
+| `presets.ini` | generated from the two for llama-server |
+| `engines/` | installed llama.cpp builds; `current` points at the one in use |
+| `models/` | downloaded models, in llama.cpp's own cache layout |
+| `logs/apollo.log` | the server's log |
+
+## Building
+
+```sh
+cargo build --release      # the binary is target/release/apollo
+cargo test                 # add -- --ignored for the tests that reach Hugging Face
+```
+
+Linux only for now (official builds for CUDA, Vulkan and CPU).
+
+This project was written with the help of Claude.
