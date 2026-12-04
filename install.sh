@@ -53,7 +53,9 @@ sudo systemctl enable apollo.service >/dev/null
 sudo systemctl restart apollo.service
 
 for _ in $(seq 1 60); do
-  if "$BIN" status 2>/dev/null | grep -q "Server: running"; then
+  # (Read in full first: grep -q stops reading at its match, and with pipefail that fails the check.)
+  status="$("$BIN" status 2>/dev/null || true)"
+  if grep -q "Server: running" <<<"$status"; then
     echo "Installed $("$BIN" --version 2>/dev/null || echo apollo) to $BIN; the apollo service runs it from boot."
     "$BIN" status | head -2
     exit 0
