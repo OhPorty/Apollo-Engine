@@ -88,6 +88,16 @@ cargo build --release      # the binary is target/release/apollo
 cargo test                 # add -- --ignored for the tests that reach Hugging Face
 ```
 
+To install it the way Ollama installs itself, with `apollo` in every terminal and its server running from boot:
+
+```sh
+./install.sh               # /usr/local/bin/apollo and the apollo systemd service (asks for sudo); again after each rebuild
+./install.sh --remove      # takes both away; ~/.apollo, with your models, stays
+```
+
+The service runs as you (Apollo keeps models and settings in your `~/.apollo`) and restarts only after a crash, so
+`apollo stop` stops it until the next boot or `sudo systemctl start apollo`.
+
 Linux only for now (official builds for CUDA, Vulkan and CPU).
 
 This project was written with the help of Claude.

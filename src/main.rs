@@ -322,11 +322,27 @@ fn model_file(paths: &Paths, id: &str) -> Option<std::path::PathBuf> {
 /// Quantizations to pick, in order, when none is named: the usual balance of size and quality.
 const PREFERRED: [&str; 7] = ["Q4_K_M", "UD-Q4_K_XL", "Q4_K_S", "IQ4_XS", "Q4_0", "Q5_K_M", "Q8_0"];
 
-fn pull(paths: &Paths, cfg: &Config, spec: &str, vision: bool, mtp: bool) -> Result<()> {
-    let (repo, quant) = match spec.split_once(':') {
-        Some((r, q)) => (r.to_string(), Some(q.to_string())),
-        None => (spec.to_string(), None),
+/// A model as people write it, as (owner/repo, quantization): `owner/repo[:QUANT]`, also with Ollama's `hf.co/` or a
+/// `huggingface.co/` address in front, and with a file's name (`...-Q8_0.gguf`) in place of the quantization.
+fn model_spec(spec: &str) -> (String, Option<String>) {
+    let mut s = spec.trim();
+    for prefix in ["https://", "http://"] {
+        s = s.strip_prefix(prefix).unwrap_or(s);
+    }
+    for prefix in ["hf.co/", "huggingface.co/", "www.huggingface.co/"] {
+        s = s.strip_prefix(prefix).unwrap_or(s);
+    }
+    let (repo, quant) = match s.split_once(':') {
+        Some((r, q)) => (r.trim_end_matches('/').to_string(), Some(q.to_string())),
+        None => (s.trim_end_matches('/').to_string(), None),
     };
+    // A file's name: its quantization, or the name itself (matched against the repository's files).
+    let quant = quant.map(|q| if q.to_lowercase().ends_with(".gguf") { quants(&[(q.clone(), 0)]).into_iter().next().map(|(x, _)| x).unwrap_or_else(|| q[..q.len() - 5].to_string()) } else { q });
+    (repo, quant)
+}
+
+fn pull(paths: &Paths, cfg: &Config, spec: &str, vision: bool, mtp: bool) -> Result<()> {
+    let (repo, quant) = model_spec(spec);
     if repo.matches('/').count() != 1 {
         bail!("give a Hugging Face repository as owner/repo, or owner/repo:QUANT");
     }
@@ -464,6 +480,16 @@ fn remove(paths: &Paths, cfg: &Config, name: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_model_is_understood_as_people_write_it() {
+        let spark = ("XHToken/Spark-X2.6-1.7B-GGUF".to_string(), Some("Q8_0".to_string()));
+        assert_eq!(model_spec("hf.co/XHToken/Spark-X2.6-1.7B-GGUF:Spark-X2.6-1.7B-Q8_0.gguf"), spark);
+        assert_eq!(model_spec("https://huggingface.co/XHToken/Spark-X2.6-1.7B-GGUF:Q8_0"), spark);
+        assert_eq!(model_spec("XHToken/Spark-X2.6-1.7B-GGUF:Q8_0"), spark);
+        assert_eq!(model_spec("unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M"), ("unsloth/Qwen4-35B-A3B-GGUF".to_string(), Some("UD-Q4_K_M".to_string())));
+        assert_eq!(model_spec("hf.co/owner/repo"), ("owner/repo".to_string(), None));
+    }
 
     #[test]
     fn the_servers_shortened_names_are_the_same_model() {
