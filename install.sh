@@ -57,7 +57,7 @@ for _ in $(seq 1 60); do
   status="$("$BIN" status 2>/dev/null || true)"
   if grep -q "Server: running" <<<"$status"; then
     echo "Installed $("$BIN" --version 2>/dev/null || echo apollo) to $BIN; the apollo service runs it from boot."
-    "$BIN" status | head -2
+    head -2 <<<"$status"
     exit 0
   fi
   sleep 1
