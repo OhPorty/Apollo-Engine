@@ -207,9 +207,14 @@ pub fn write(paths: &Paths, cfg: &Config, records: &Records) -> Result<()> {
     for (k, v) in &cfg.defaults {
         writeln!(ini, "{k} = {}", ini_value(v))?;
     }
-    let ids: std::collections::BTreeSet<&String> = records.models.keys().chain(cfg.models.keys()).collect();
+    // The window an app asked a model to run with (control.rs) goes over every other setting of it.
+    let windows = crate::control::windows(paths);
+    let ids: std::collections::BTreeSet<&String> = records.models.keys().chain(cfg.models.keys()).chain(windows.keys()).collect();
     for id in ids {
-        let s = effective(cfg, records, id);
+        let mut s = effective(cfg, records, id);
+        if let Some(ctx) = windows.get(id) {
+            s.insert("ctx-size".into(), toml::Value::Integer(*ctx as i64));
+        }
         if s.is_empty() {
             continue;
         }

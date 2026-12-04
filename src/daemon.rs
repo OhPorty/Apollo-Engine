@@ -99,6 +99,10 @@ pub fn run(paths: &Paths, cfg: &Config) -> Result<()> {
 
 fn supervise(paths: &Paths, cfg: &Config) -> Result<()> {
     presets::write(paths, cfg, &Records::load(paths)?)?;
+    // Apps choosing the window a model runs with; without it, models still run with their presets.
+    if let Err(e) = crate::control::serve(paths.clone(), cfg.clone()) {
+        log(&format!("{e:#}"));
+    }
     let server = Server::new(&cfg.base_url())?;
     let mut restarts: Vec<Instant> = vec![];
     let mut router = spawn_router(paths, cfg)?;

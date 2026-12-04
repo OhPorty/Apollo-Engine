@@ -3,6 +3,7 @@
 use anyhow::{Context, Result};
 use std::path::PathBuf;
 
+#[derive(Clone)]
 pub struct Paths {
     pub root: PathBuf,
     /// Installed llama.cpp builds, one folder each, and `current`, a link to the one in use.
@@ -16,6 +17,8 @@ pub struct Paths {
     pub models: PathBuf,
     /// Generated from the two above for llama-server; not to be edited by hand.
     pub presets: PathBuf,
+    /// The context window apps asked each model to run with (see control.rs).
+    pub windows: PathBuf,
     pub pid: PathBuf,
     /// Source checkouts for engines built here.
     pub src: PathBuf,
@@ -34,6 +37,7 @@ impl Paths {
             config: root.join("config.toml"),
             models: root.join("models.toml"),
             presets: root.join("presets.ini"),
+            windows: root.join("windows.toml"),
             pid: root.join("apollo.pid"),
             src: root.join("src"),
             root,

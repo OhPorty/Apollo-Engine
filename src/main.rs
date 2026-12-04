@@ -1,6 +1,7 @@
 // Apollo: bare llama.cpp with the conveniences of Ollama.
 
 mod config;
+mod control;
 mod daemon;
 mod engine;
 mod gguf;

@@ -23,6 +23,9 @@ pub struct Model {
     #[serde(default)]
     pub architecture: Option<Value>,
     pub context_length: Option<u64>,
+    /// While loaded: llama-server's facts about it (n_ctx, the window it runs with, among them).
+    #[serde(default)]
+    pub meta: Option<Value>,
 }
 
 #[derive(Deserialize, Debug, Clone, Default)]
