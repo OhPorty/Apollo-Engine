@@ -8,21 +8,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-const CATALOG: &str = include_str!("catalog.toml");
-
-#[derive(Deserialize)]
-struct Catalog {
-    family: Vec<Family>,
-}
-
-#[derive(Deserialize)]
-struct Family {
-    name: String,
-    #[serde(rename = "match")]
-    pattern: String,
-    source: String,
-    settings: BTreeMap<String, toml::Value>,
-}
+/// Sampling settings as model cards and generation_config.json name them, and as llama-server does.
+const SAMPLING: [(&str, &str); 6] = [("temperature", "temperature"), ("top_p", "top-p"), ("top_k", "top-k"), ("min_p", "min-p"), ("repetition_penalty", "repeat-penalty"), ("presence_penalty", "presence-penalty")];
 
 /// Apollo's record of each pulled model: the settings found for it and where they came from.
 #[derive(Serialize, Deserialize, Default)]
@@ -53,8 +40,9 @@ impl Records {
     }
 }
 
-/// The recommended settings for a Hugging Face repository: its family's documented ones, then the sampling in its base
-/// model's generation_config.json. Nothing found means llama.cpp's defaults and those in the GGUF file itself.
+/// The recommended settings for a Hugging Face repository: the sampling its makers recommend in the model card (the
+/// base model's first), over the sampling in its generation_config.json. Nothing found means llama.cpp's defaults
+/// and those in the GGUF file itself.
 pub fn recommend(repo: &str, token: Option<&str>) -> Record {
     let mut rec = Record::default();
     let info = hf_info(repo, token).unwrap_or(serde_json::Value::Null);
@@ -63,13 +51,12 @@ pub fn recommend(repo: &str, token: Option<&str>) -> Record {
         serde_json::Value::Array(a) => a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect(),
         _ => vec![],
     };
-    let names: Vec<&str> = std::iter::once(repo).chain(base.iter().map(String::as_str)).collect();
 
     // The model's own generation settings first, so a documented family's values go over them.
     for b in base.iter().map(String::as_str).chain(std::iter::once(repo)) {
         if let Some(gen_cfg) = generation_config(b, token) {
             let mut found = vec![];
-            for (theirs, ours) in [("temperature", "temperature"), ("top_p", "top-p"), ("top_k", "top-k"), ("min_p", "min-p"), ("repetition_penalty", "repeat-penalty"), ("presence_penalty", "presence-penalty")] {
+            for (theirs, ours) in SAMPLING {
                 if let Some(v) = gen_cfg.get(theirs).and_then(json_to_toml) {
                     rec.settings.insert(ours.into(), v);
                     found.push(ours);
@@ -81,17 +68,57 @@ pub fn recommend(repo: &str, token: Option<&str>) -> Record {
             }
         }
     }
-    if let Ok(cat) = toml::from_str::<Catalog>(CATALOG) {
-        for f in cat.family {
-            let Ok(re) = regex::RegexBuilder::new(&f.pattern).case_insensitive(true).build() else { continue };
-            if names.iter().any(|n| re.is_match(n)) {
-                rec.settings.extend(f.settings);
-                rec.sources.push(format!("{} settings from {}", f.name, f.source));
-                break;
-            }
+    // The model card's recommended sampling: the makers' (the base model's) card first.
+    for b in base.iter().map(String::as_str).chain(std::iter::once(repo)) {
+        if let Some((settings, line)) = card(b, token).and_then(|text| card_sampling(&text)) {
+            rec.settings.extend(settings);
+            rec.sources.push(format!("sampling from https://huggingface.co/{b} (model card: \"{line}\")"));
+            break;
         }
     }
     rec
+}
+
+fn card(repo: &str, token: Option<&str>) -> Option<String> {
+    let mut req = crate::util::http().ok()?.get(format!("https://huggingface.co/{repo}/raw/main/README.md"));
+    if let Some(t) = token {
+        req = req.bearer_auth(t);
+    }
+    let r = req.send().ok()?;
+    if !r.status().is_success() {
+        return None;
+    }
+    r.text().ok()
+}
+
+/// The sampling a model card recommends, with the line it came from: the lines that set at least three sampling
+/// values (`temperature=1.0, top_p=0.95, ...`; code examples set one per line), preferring thinking mode (what
+/// Athena uses) and general tasks, otherwise the first.
+pub fn card_sampling(text: &str) -> Option<(BTreeMap<String, toml::Value>, String)> {
+    let value = regex::Regex::new(r"(?i)\b(temperature|top_p|top_k|min_p|repetition_penalty|presence_penalty)\s*[=:]\s*`?\s*(-?[0-9]+(?:\.[0-9]+)?)").ok()?;
+    let mut best: Option<(i32, BTreeMap<String, toml::Value>, String)> = None;
+    for line in text.lines() {
+        let mut settings = BTreeMap::new();
+        for c in value.captures_iter(line) {
+            let theirs = c[1].to_lowercase();
+            let Some((_, ours)) = SAMPLING.iter().find(|(t, _)| *t == theirs) else { continue };
+            let v = if theirs == "top_k" { c[2].parse::<i64>().ok().map(toml::Value::Integer) } else { c[2].parse::<f64>().ok().map(toml::Value::Float) };
+            if let Some(v) = v {
+                settings.entry(ours.to_string()).or_insert(v);
+            }
+        }
+        if settings.len() < 3 {
+            continue;
+        }
+        let l = line.to_lowercase();
+        let thinking = l.contains("thinking") && !l.contains("non-thinking") && !l.contains("instruct");
+        let score = if thinking { 2 } else { 0 } + if l.contains("general") { 1 } else { 0 };
+        if best.as_ref().is_none_or(|(s, _, _)| score > *s) {
+            let label = line.split(':').next().unwrap_or(line).trim_start_matches(['>', '-', '*', ' ']).trim().chars().take(80).collect();
+            best = Some((score, settings, label));
+        }
+    }
+    best.map(|(_, s, l)| (s, l))
 }
 
 /// The multi-token prediction layers built into a model file (0 when it has none or can't be read).
@@ -213,9 +240,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn catalog_parses_and_values_are_written_for_llama_server() {
-        let cat: Catalog = toml::from_str(CATALOG).expect("catalog.toml is valid");
-        assert!(cat.family.iter().all(|f| regex::Regex::new(&f.pattern).is_ok() && !f.source.is_empty()));
+    fn values_are_written_for_llama_server() {
         assert_eq!(ini_value(&toml::Value::Float(0.6)), "0.6");
         assert_eq!(ini_value(&toml::Value::Boolean(false)), "false");
         let kwargs: toml::Value = toml::from_str::<toml::Table>("k = { enable_thinking = true }").unwrap()["k"].clone();
@@ -240,6 +265,26 @@ mod tests {
         assert_eq!(set.settings["spec-type"], toml::Value::String("ngram-simple".into()));
     }
 
+    #[test]
+    fn a_model_cards_recommended_sampling_is_read_preferring_thinking_mode_for_general_tasks() {
+        // Qwen3.6's card: several modes on lines of their own.
+        let qwen36 = "## Best Practices\n> - Thinking mode for general tasks: `temperature=1.0, top_p=0.95, top_k=20, min_p=0.0, presence_penalty=1.5, repetition_penalty=1.0`\n> - Thinking mode for precise coding tasks (e.g. WebDev): `temperature=0.6, top_p=0.95, top_k=20, min_p=0.0, presence_penalty=0.0, repetition_penalty=1.0`\n> - Instruct (or non-thinking) mode: `temperature=0.7, top_p=0.80, top_k=20, min_p=0.0, presence_penalty=1.5, repetition_penalty=1.0`\n    temperature=0.7,\n";
+        let (s, line) = card_sampling(qwen36).unwrap();
+        assert_eq!(s["presence-penalty"], toml::Value::Float(1.5));
+        assert_eq!(s["temperature"], toml::Value::Float(1.0));
+        assert_eq!(s["top-k"], toml::Value::Integer(20));
+        assert_eq!(s["repeat-penalty"], toml::Value::Float(1.0));
+        assert_eq!(line, "Thinking mode for general tasks");
+        // Qwen4's: each value quoted on its own, non-thinking listed second.
+        let qwen4 = "> - Non-thinking Mode: `temperature=0.7`, `top_p=0.80`, `top_k=20`, `min_p=0.0`, `presence_penalty=1.5`, `repetition_penalty=1.0`\n> - Thinking Mode: `temperature=1.0`, `top_p=0.95`, `top_k=20`, `min_p=0.0`, `presence_penalty=0.0`, `repetition_penalty=1.0`\n";
+        let (s, line) = card_sampling(qwen4).unwrap();
+        assert_eq!(s["presence-penalty"], toml::Value::Float(0.0));
+        assert_eq!(s["min-p"], toml::Value::Float(0.0));
+        assert_eq!(line, "Thinking Mode");
+        // A card with only a code example (one value per line) recommends nothing.
+        assert!(card_sampling("client.chat(\n    temperature=0.7,\n    top_p=0.8,\n)").is_none());
+    }
+
     /// Reaches Hugging Face: run with `cargo test -- --ignored`.
     #[test]
     #[ignore]
@@ -248,6 +293,9 @@ mod tests {
         assert_eq!(r.settings.get("presence-penalty"), Some(&toml::Value::Float(1.5)));
         assert_eq!(r.settings.get("top-k"), Some(&toml::Value::Integer(20)));
         assert!(r.sources.iter().any(|s| s.contains("Qwen/Qwen3.6-35B-A3B")), "{:?}", r.sources);
+        let r = recommend("unsloth/Qwen4-35B-A3B-GGUF", None);
+        assert_eq!(r.settings.get("presence-penalty"), Some(&toml::Value::Float(0.0)));
+        assert_eq!(r.settings.get("min-p"), Some(&toml::Value::Float(0.0)));
         println!("{:#?} {:#?}", r.settings, r.sources);
     }
 }

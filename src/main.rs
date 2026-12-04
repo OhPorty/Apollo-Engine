@@ -274,15 +274,32 @@ fn model_size(paths: &Paths, id: &str) -> u64 {
     let dir = paths.cache.join(format!("models--{}", repo.replace('/', "--"))).join("snapshots");
     let quant = quant.to_lowercase();
     let mut total = 0;
-    for snap in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        for f in std::fs::read_dir(snap.path()).into_iter().flatten().flatten() {
-            let name = f.file_name().to_string_lossy().to_lowercase();
-            if name.ends_with(".gguf") && (name.contains(&quant) || name.starts_with("mmproj")) {
-                total += std::fs::metadata(f.path()).map(|m| m.len()).unwrap_or(0);
-            }
+    for f in snapshot_files(&dir) {
+        let name = f.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+        if name.ends_with(".gguf") && (name.contains(&quant) || name.starts_with("mmproj")) {
+            total += std::fs::metadata(&f).map(|m| m.len()).unwrap_or(0);
         }
     }
     total
+}
+
+/// Every file in a model's snapshots, subfolders included (some repositories keep each quantization's split files in a
+/// folder of its own, like UD-Q4_K_M/...-00001-of-00002.gguf).
+fn snapshot_files(snapshots: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut files = Vec::new();
+    let mut dirs: Vec<std::path::PathBuf> = std::fs::read_dir(snapshots).into_iter().flatten().flatten().map(|s| s.path()).collect();
+    while let Some(d) = dirs.pop() {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            let p = e.path();
+            // Files in a snapshot are links to blobs: follow them to tell a folder from a file.
+            if std::fs::metadata(&p).map(|m| m.is_dir()).unwrap_or(false) {
+                dirs.push(p);
+            } else {
+                files.push(p);
+            }
+        }
+    }
+    files
 }
 
 /// The model's own file (the first part of a split one), not its sidecars.
@@ -290,11 +307,8 @@ fn model_file(paths: &Paths, id: &str) -> Option<std::path::PathBuf> {
     let (repo, quant) = id.split_once(':')?;
     let dir = paths.cache.join(format!("models--{}", repo.replace('/', "--"))).join("snapshots");
     let quant = quant.to_lowercase();
-    let mut found: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
-        .ok()?
-        .flatten()
-        .flat_map(|snap| std::fs::read_dir(snap.path()).into_iter().flatten().flatten())
-        .map(|f| f.path())
+    let mut found: Vec<std::path::PathBuf> = snapshot_files(&dir)
+        .into_iter()
         .filter(|p| {
             let n = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
             n.ends_with(".gguf") && n.contains(&quant) && !n.starts_with("mmproj") && !n.starts_with("mtp")

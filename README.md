@@ -9,8 +9,9 @@ llama.cpp option, and its speed. Apollo is the manager around it:
 - **Models load and unload themselves:** a model loads when a request names it and is unloaded completely after it has
   been idle (5 minutes by default). Only one model is loaded at a time unless you allow more.
 - **Plug and play:** `apollo pull owner/repo` downloads a GGUF model from Hugging Face, with its vision projector when it
-  has one, and its multi-token prediction (MTP) head when it has one (switched on, for faster writing), and looks up its recommended settings: the sampling in the model's `generation_config.json`, and for model
-  families whose makers document more, those settings (see `src/catalog.toml`, each entry with its source). Anything
+  has one, and its multi-token prediction (MTP) head when it has one (switched on, for faster writing), and looks up its recommended settings: the sampling in the model's `generation_config.json`, and over it the
+  sampling its makers recommend in the model card (thinking mode for general tasks, when the card lists several), with
+  the line it came from (`apollo show`). Split models kept in a folder per quantization are found too. Anything
   undocumented is left to llama.cpp's defaults and the settings in the model file itself.
 - **An engine you can update:** `apollo engine update` installs the newest official llama.cpp release built for your
   hardware, checks that it starts and sees your GPU before using it, and keeps earlier builds to switch back to.
