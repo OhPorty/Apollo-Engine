@@ -98,6 +98,12 @@ pub fn run(paths: &Paths, cfg: &Config) -> Result<()> {
 }
 
 fn supervise(paths: &Paths, cfg: &Config) -> Result<()> {
+    // What was kept for models that are no longer downloaded goes: llama-server would list them as models.
+    match presets::prune(paths) {
+        Ok(gone) if !gone.is_empty() => log(&format!("forgot models that are no longer downloaded: {}", gone.join(", "))),
+        Ok(_) => {}
+        Err(e) => log(&format!("couldn't forget models that are gone: {e:#}")),
+    }
     presets::write(paths, cfg, &Records::load(paths)?)?;
     // Apps choosing the window a model runs with; without it, models still run with their presets.
     if let Err(e) = crate::control::serve(paths.clone(), cfg.clone()) {

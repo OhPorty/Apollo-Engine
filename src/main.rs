@@ -1,5 +1,6 @@
 // Apollo: bare llama.cpp with the conveniences of Ollama.
 
+mod cache;
 mod config;
 mod control;
 mod daemon;
@@ -10,6 +11,7 @@ mod presets;
 mod server;
 mod util;
 
+use cache::{model_file, model_size};
 use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 use config::Config;
@@ -269,56 +271,6 @@ fn show(paths: &Paths, cfg: &Config, name: &str) -> Result<()> {
     Ok(())
 }
 
-/// The size on disk of a downloaded model (owner/repo:QUANT): its files in the cache, vision projector included.
-fn model_size(paths: &Paths, id: &str) -> u64 {
-    let Some((repo, quant)) = id.split_once(':') else { return 0 };
-    let dir = paths.cache.join(format!("models--{}", repo.replace('/', "--"))).join("snapshots");
-    let quant = quant.to_lowercase();
-    let mut total = 0;
-    for f in snapshot_files(&dir) {
-        let name = f.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
-        if name.ends_with(".gguf") && (name.contains(&quant) || name.starts_with("mmproj")) {
-            total += std::fs::metadata(&f).map(|m| m.len()).unwrap_or(0);
-        }
-    }
-    total
-}
-
-/// Every file in a model's snapshots, subfolders included (some repositories keep each quantization's split files in a
-/// folder of its own, like UD-Q4_K_M/...-00001-of-00002.gguf).
-fn snapshot_files(snapshots: &std::path::Path) -> Vec<std::path::PathBuf> {
-    let mut files = Vec::new();
-    let mut dirs: Vec<std::path::PathBuf> = std::fs::read_dir(snapshots).into_iter().flatten().flatten().map(|s| s.path()).collect();
-    while let Some(d) = dirs.pop() {
-        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
-            let p = e.path();
-            // Files in a snapshot are links to blobs: follow them to tell a folder from a file.
-            if std::fs::metadata(&p).map(|m| m.is_dir()).unwrap_or(false) {
-                dirs.push(p);
-            } else {
-                files.push(p);
-            }
-        }
-    }
-    files
-}
-
-/// The model's own file (the first part of a split one), not its sidecars.
-fn model_file(paths: &Paths, id: &str) -> Option<std::path::PathBuf> {
-    let (repo, quant) = id.split_once(':')?;
-    let dir = paths.cache.join(format!("models--{}", repo.replace('/', "--"))).join("snapshots");
-    let quant = quant.to_lowercase();
-    let mut found: Vec<std::path::PathBuf> = snapshot_files(&dir)
-        .into_iter()
-        .filter(|p| {
-            let n = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
-            n.ends_with(".gguf") && n.contains(&quant) && !n.starts_with("mmproj") && !n.starts_with("mtp")
-        })
-        .collect();
-    found.sort();
-    found.into_iter().next()
-}
-
 /// Quantizations to pick, in order, when none is named: the usual balance of size and quality.
 const PREFERRED: [&str; 7] = ["Q4_K_M", "UD-Q4_K_XL", "Q4_K_S", "IQ4_XS", "Q4_0", "Q5_K_M", "Q8_0"];
 
@@ -467,11 +419,11 @@ fn remove(paths: &Paths, cfg: &Config, name: &str) -> Result<()> {
         s.unload(&id)?;
         s.wait_unloaded(&id)?;
     }
+    // Its settings first: while llama-server lists a model by its settings, it won't delete its files.
+    presets::forget(paths, std::slice::from_ref(&id))?;
+    presets::write(paths, cfg, &Records::load(paths)?)?;
+    s.models(true)?;
     s.delete(&id)?;
-    let mut records = Records::load(paths)?;
-    records.models.remove(&id);
-    records.save(paths)?;
-    presets::write(paths, cfg, &records)?;
     s.models(true)?;
     println!("Deleted {id}.");
     Ok(())

@@ -209,7 +209,8 @@ pub fn write(paths: &Paths, cfg: &Config, records: &Records) -> Result<()> {
     }
     // The window an app asked a model to run with (control.rs) goes over every other setting of it.
     let windows = crate::control::windows(paths);
-    let ids: std::collections::BTreeSet<&String> = records.models.keys().chain(cfg.models.keys()).chain(windows.keys()).collect();
+    // Only downloaded models: settings for one that's gone would have llama-server list it as a model.
+    let ids: std::collections::BTreeSet<&String> = records.models.keys().chain(cfg.models.keys()).chain(windows.keys()).filter(|id| crate::cache::downloaded(paths, id)).collect();
     for id in ids {
         let mut s = effective(cfg, records, id);
         if let Some(ctx) = windows.get(id) {
@@ -229,6 +230,74 @@ pub fn write(paths: &Paths, cfg: &Config, records: &Records) -> Result<()> {
     Ok(())
 }
 
+/// Forget models that are no longer downloaded (see `forget`); returns their names.
+pub fn prune(paths: &Paths) -> Result<Vec<String>> {
+    let mut ids: std::collections::BTreeSet<String> = Records::load(paths)?.models.into_keys().collect();
+    ids.extend(crate::control::windows(paths).into_keys());
+    ids.extend(config_models(paths));
+    let gone: Vec<String> = ids.into_iter().filter(|id| !crate::cache::downloaded(paths, id)).collect();
+    forget(paths, &gone)?;
+    Ok(gone)
+}
+
+/// Remove everything Apollo keeps for these models: its records of them, the windows apps asked for, and their
+/// sections in config.toml (the rest of that file, comments included, stays exactly as it was written).
+pub fn forget(paths: &Paths, ids: &[String]) -> Result<()> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let mut records = Records::load(paths)?;
+    if ids.iter().any(|id| records.models.remove(id).is_some()) {
+        records.save(paths)?;
+    }
+    let mut windows = crate::control::windows(paths);
+    if ids.iter().any(|id| windows.remove(id).is_some()) {
+        crate::control::save_windows(paths, &windows)?;
+    }
+    if let Ok(text) = std::fs::read_to_string(&paths.config) {
+        let pruned = ids.iter().fold(text.clone(), |t, id| without_section(&t, id));
+        if pruned != text {
+            std::fs::write(&paths.config, pruned)?;
+        }
+    }
+    Ok(())
+}
+
+/// The models config.toml has a [models."..."] section for.
+fn config_models(paths: &Paths) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(&paths.config) else { return vec![] };
+    let Ok(table) = toml::from_str::<toml::Table>(&text) else { return vec![] };
+    table.get("models").and_then(|m| m.as_table()).map(|m| m.keys().cloned().collect()).unwrap_or_default()
+}
+
+/// `text` (a TOML file) without the [models."id"] section (and its subtables), everything else as it was.
+fn without_section(text: &str, id: &str) -> String {
+    let own = |line: &str| -> bool {
+        let t = line.trim();
+        let Some(inner) = t.strip_prefix('[').and_then(|r| r.strip_suffix(']')) else { return false };
+        let inner = inner.trim();
+        inner == format!("models.\"{id}\"") || inner.starts_with(&format!("models.\"{id}\"."))
+    };
+    let mut out: Vec<&str> = Vec::new();
+    let mut skipping = false;
+    for line in text.lines() {
+        if line.trim_start().starts_with('[') {
+            skipping = own(line);
+        }
+        if !skipping {
+            out.push(line);
+        }
+    }
+    let mut joined = out.join("\n");
+    while joined.contains("\n\n\n") {
+        joined = joined.replace("\n\n\n", "\n\n");
+    }
+    if text.ends_with('\n') && !joined.ends_with('\n') {
+        joined.push('\n');
+    }
+    joined
+}
+
 fn ini_value(v: &toml::Value) -> String {
     match v {
         toml::Value::String(s) => s.clone(),
@@ -243,6 +312,14 @@ fn ini_value(v: &toml::Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_gone_models_section_leaves_config_toml_otherwise_as_written() {
+        let text = "# Apollo settings\nport = 11435\n\n# my notes on the big one\n[models.\"a/b:Q4_K_M\"]\nctx-size = 65536\n\n[models.\"a/b:Q4_K_M\".chat-template-kwargs]\nx = 1\n\n[models.\"c/d:Q8_0\"]\ntemperature = 0.5 # mine\n";
+        let out = without_section(text, "a/b:Q4_K_M");
+        assert_eq!(out, "# Apollo settings\nport = 11435\n\n# my notes on the big one\n[models.\"c/d:Q8_0\"]\ntemperature = 0.5 # mine\n");
+        assert_eq!(without_section(text, "x/y:Q4_0"), text);
+    }
 
     #[test]
     fn values_are_written_for_llama_server() {

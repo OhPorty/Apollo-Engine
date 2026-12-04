@@ -28,7 +28,11 @@ pub fn windows(paths: &Paths) -> BTreeMap<String, u64> {
 fn remember(paths: &Paths, model: &str, ctx: u64) -> Result<()> {
     let mut all = windows(paths);
     all.insert(model.to_string(), ctx);
-    let text = format!("# The context window apps asked each model to run with (written by Apollo).\n{}", toml::to_string(&all)?);
+    save_windows(paths, &all)
+}
+
+pub fn save_windows(paths: &Paths, all: &BTreeMap<String, u64>) -> Result<()> {
+    let text = format!("# The context window apps asked each model to run with (written by Apollo).\n{}", toml::to_string(all)?);
     std::fs::write(&paths.windows, text)?;
     Ok(())
 }
