@@ -334,6 +334,7 @@ fn pull(paths: &Paths, cfg: &Config, spec: &str, vision: bool, mtp: bool) -> Res
         println!("{id} is already downloaded; looking up its settings again.");
     } else {
         let extras: Vec<&str> = sidecars.iter().filter(|k| offered(k)).map(|k| if *k == "mtp" { "MTP head" } else { "vision projector" }).collect();
+        readable(paths, &repo, &quant, &names, token.as_deref())?;
         println!("Downloading {id}{}...", if extras.is_empty() { String::new() } else { format!(" with its {}", extras.join(" and ")) });
         s.download(&id, &sidecars)?;
     }
@@ -375,6 +376,65 @@ fn files_all(repo: &str, token: Option<&str>) -> Vec<String> {
 }
 
 /// The GGUF files of a repository with their sizes, vision projectors left out.
+/// A file's quantization as llama.cpp reads it: the last "-" or "." separated word before .gguf (and a split's number).
+fn file_tag(path: &str) -> Option<String> {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let stem = name.strip_suffix(".gguf")?;
+    let stem = regex::Regex::new(r"(?i)^(.+)-\d{5}-of-\d{5}$").ok()?.captures(stem).map(|c| c[1].to_string()).unwrap_or_else(|| stem.to_string());
+    let tag = stem.rsplit(['-', '.']).next()?;
+    (tag != stem).then(|| tag.to_uppercase())
+}
+
+/// A model file as llama.cpp's downloader counts one (not a vision projector, MTP head or importance matrix).
+fn is_model_file(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path).to_lowercase();
+    name.ends_with(".gguf") && !name.starts_with("mmproj") && !name.starts_with("mtp-") && !name.contains("imatrix")
+}
+
+/// The file llama-server downloads for `quant`: the first model file with it as a whole word (its first part, if split).
+fn file_for(names: &[String], quant: &str) -> Option<String> {
+    let re = regex::RegexBuilder::new(&format!(r"(^|[-./]){}[.-]", regex::escape(quant))).case_insensitive(true).build().ok()?;
+    names.iter().find(|f| is_model_file(f) && re.is_match(f) && !regex::Regex::new(r"-0000[2-9]-of-|-000[1-9]\d-of-").map(|r| r.is_match(f)).unwrap_or(false)).cloned()
+}
+
+/// The first tensor in a Hugging Face file whose weight format the engine can't read, read from the file's header
+/// (its first megabytes) without downloading the file.
+fn unreadable_tensor(repo: &str, file: &str, types: u32, token: Option<&str>) -> Result<Option<(String, u32)>> {
+    let url = format!("https://huggingface.co/{repo}/resolve/main/{file}");
+    let mut last = None;
+    for mb in [8u64, 64] {
+        let mut req = util::http()?.get(&url).header("Range", format!("bytes=0-{}", mb * 1024 * 1024 - 1));
+        if let Some(t) = token {
+            req = req.bearer_auth(t);
+        }
+        let head = req.send()?.error_for_status()?.bytes()?;
+        match gguf::tensor_types(&mut &head[..]) {
+            Ok(list) => return Ok(list.into_iter().find(|(_, t)| *t >= types)),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last.unwrap_or_else(|| anyhow::anyhow!("no header")))
+}
+
+/// Stop before downloading a file whose weights this llama.cpp build can't read, naming the files here it can.
+fn readable(paths: &Paths, repo: &str, quant: &str, names: &[String], token: Option<&str>) -> Result<()> {
+    // Not known (no build, or no way to tell): leave it to the download.
+    let Some(types) = engine::type_count(paths) else { return Ok(()) };
+    let Some(file) = file_for(names, quant) else { return Ok(()) };
+    let Ok(Some((tensor, kind))) = unreadable_tensor(repo, &file, types, token) else { return Ok(()) };
+    let tag = engine::current(paths).map(|(_, t)| t).unwrap_or_default();
+    let mut others: Vec<String> = names.iter().filter(|f| is_model_file(f)).filter_map(|f| file_tag(f)).filter(|t| !t.eq_ignore_ascii_case(quant)).collect();
+    others.sort();
+    others.dedup();
+    let can: Vec<String> = others.into_iter().filter(|q| file_for(names, q).is_some_and(|f| matches!(unreadable_tensor(repo, &f, types, token), Ok(None)))).collect();
+    let name = file.rsplit('/').next().unwrap_or(&file);
+    bail!(
+        "{name} stores its weights in a format this llama.cpp build ({tag}) can't read ({tensor} is ggml type {kind}; it reads types 0 to {}), so nothing was downloaded. {}",
+        types - 1,
+        if can.is_empty() { "None of this repository's files can be read by it; its model card says which llama.cpp it needs.".to_string() } else { format!("Files here it can read: {}.", can.join(", ")) }
+    )
+}
+
 fn hf_ggufs(repo: &str, token: Option<&str>) -> Result<Vec<(String, u64)>> {
     let mut req = util::http()?.get(format!("https://huggingface.co/api/models/{repo}/tree/main?recursive=true"));
     if let Some(t) = token {
@@ -432,6 +492,16 @@ fn remove(paths: &Paths, cfg: &Config, name: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_file_for_a_quantization_is_the_one_llama_cpp_downloads() {
+        let names: Vec<String> = ["Ternary-Bonsai-2-4B-DFlash2-BF16.gguf", "Ternary-Bonsai-2-4B-PQ2_0-MTP-Q8_0.gguf", "Ternary-Bonsai-2-4B-PQ2_0.gguf", "Ternary-Bonsai-2-4B-PTQ1_0.gguf", "Ternary-Bonsai-2-4B-Q2_0.gguf", "Ternary-Bonsai-2-4B-mmproj-Q8_0.gguf", "UD-Q4_K_M/Qwen4-UD-Q4_K_M-00001-of-00002.gguf", "UD-Q4_K_M/Qwen4-UD-Q4_K_M-00002-of-00002.gguf"].map(String::from).to_vec();
+        assert_eq!(file_for(&names, "Q2_0").as_deref(), Some("Ternary-Bonsai-2-4B-Q2_0.gguf"), "a whole word: not PQ2_0");
+        assert_eq!(file_for(&names, "Q8_0").as_deref(), Some("Ternary-Bonsai-2-4B-PQ2_0-MTP-Q8_0.gguf"), "llama.cpp's pick, the vision file left out");
+        assert_eq!(file_for(&names, "UD-Q4_K_M").as_deref(), Some("UD-Q4_K_M/Qwen4-UD-Q4_K_M-00001-of-00002.gguf"));
+        assert_eq!(file_tag("Ternary-Bonsai-2-4B-PQ2_0.gguf").as_deref(), Some("PQ2_0"));
+        assert_eq!(file_tag("UD-Q4_K_M/Qwen4-UD-Q4_K_M-00002-of-00002.gguf").as_deref(), Some("Q4_K_M"));
+    }
 
     #[test]
     fn a_model_is_understood_as_people_write_it() {

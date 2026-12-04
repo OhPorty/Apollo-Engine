@@ -46,6 +46,39 @@ pub fn metadata(path: &Path) -> Result<BTreeMap<String, Value>> {
     Ok(out)
 }
 
+/// Each tensor's name and weight format (its ggml type number), from the start of a GGUF file: the header holds the
+/// whole tensor list before any weights, so the first few megabytes are enough.
+pub fn tensor_types(r: &mut impl Read) -> Result<Vec<(String, u32)>> {
+    let mut magic = [0u8; 4];
+    r.read_exact(&mut magic)?;
+    if &magic != b"GGUF" {
+        bail!("not a GGUF file");
+    }
+    let version = u32_(r)?;
+    if version < 2 {
+        bail!("GGUF version {version} is too old");
+    }
+    let tensors = u64_(r)?;
+    let count = u64_(r)?;
+    for _ in 0..count {
+        let _key = string(r)?;
+        let kind = u32_(r)?;
+        value(r, kind)?;
+    }
+    let mut out = Vec::new();
+    for _ in 0..tensors {
+        let name = string(r)?;
+        let dims = u32_(r)?;
+        for _ in 0..dims {
+            u64_(r)?;
+        }
+        let kind = u32_(r)?;
+        let _offset = u64_(r)?;
+        out.push((name, kind));
+    }
+    Ok(out)
+}
+
 fn value(r: &mut impl Read, kind: u32) -> Result<Value> {
     Ok(match kind {
         0 => Value::Int(byte(r)? as i64),

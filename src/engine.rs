@@ -68,6 +68,24 @@ pub fn current(paths: &Paths) -> Option<(PathBuf, String)> {
     dir.join("llama-server").exists().then_some((dir, tag))
 }
 
+/// How many weight formats (ggml types) the build in use can read: types 0 to this minus 1. From the build's own
+/// source (built here) or its release's ggml.h on GitHub, remembered next to the build. None when it can't be found.
+pub fn type_count(paths: &Paths) -> Option<u32> {
+    let (dir, tag) = current(paths)?;
+    let remembered = dir.join("ggml-type-count");
+    if let Some(n) = std::fs::read_to_string(&remembered).ok().and_then(|t| t.trim().parse().ok()) {
+        return Some(n);
+    }
+    let base = tag.trim_end_matches("-local");
+    let header = std::fs::read_to_string(paths.src.join(base).join("ggml").join("include").join("ggml.h")).ok().or_else(|| {
+        let url = format!("https://raw.githubusercontent.com/ggml-org/llama.cpp/{base}/ggml/include/ggml.h");
+        crate::util::http().ok()?.get(url).send().ok()?.error_for_status().ok()?.text().ok()
+    })?;
+    let n: u32 = regex::Regex::new(r"GGML_TYPE_COUNT\s*=\s*(\d+)").ok()?.captures(&header)?[1].parse().ok()?;
+    let _ = std::fs::write(&remembered, n.to_string());
+    Some(n)
+}
+
 pub fn installed(paths: &Paths) -> Result<Vec<String>> {
     let mut tags: Vec<String> = std::fs::read_dir(&paths.engines)?
         .filter_map(|e| e.ok())
