@@ -2,6 +2,8 @@
 name = "apollo"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.85"
+repository = "https://github.com/OhPorty/Apollo-Engine"
 description = "Bare llama.cpp with the conveniences of Ollama: headless serving, models that load and unload themselves, Hugging Face pulls with recommended settings, and an engine you can update."
 license = "MIT"
 

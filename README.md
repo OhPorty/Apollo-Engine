@@ -20,6 +20,25 @@ llama.cpp option, and its speed. Apollo is the manager around it:
 Apollo uses llama-server's router mode: `llama-server` serves every model, starting one process per model as needed.
 Ollama (https://github.com/ollama/ollama) served as the documented example of what such a tool should do.
 
+## Requirements
+
+- Linux on x86-64, with systemd for the service.
+- Rust 1.85 or newer, to build Apollo.
+- For `apollo engine update` (official llama.cpp builds): an NVIDIA driver for CUDA, or Vulkan, or neither for CPU.
+- For `apollo engine build` (llama.cpp from source): `git`, `cmake`, a C++ compiler, and for NVIDIA GPUs the CUDA
+  toolkit (`nvcc`).
+
+## Install
+
+```sh
+git clone https://github.com/OhPorty/Apollo-Engine.git apollo
+cd apollo
+cargo build --release
+./install.sh               # apollo in every terminal, and its server from boot (asks for sudo)
+apollo engine update       # llama.cpp for your hardware
+apollo pull unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q4_K_XL
+```
+
 ## Defaults
 
 Apollo gives llama-server these settings for every model; `[defaults]` in config.toml goes over them. Each was measured
