@@ -49,7 +49,7 @@ pub fn start(paths: &Paths, cfg: &Config) -> Result<()> {
         });
     }
     let mut child = cmd.spawn().context("can't start the service")?;
-    let server = Server::new(&cfg.base_url())?;
+    let server = Server::of(paths, cfg)?;
     let started = Instant::now();
     while started.elapsed() < Duration::from_secs(60) {
         if let Some(status) = child.try_wait()? {
@@ -113,7 +113,7 @@ fn supervise(paths: &Paths, cfg: &Config) -> Result<()> {
     if let Err(e) = crate::control::serve(paths.clone(), cfg.clone()) {
         log(&format!("{e:#}"));
     }
-    let server = Server::new(&cfg.base_url())?;
+    let server = Server::of(paths, cfg)?;
     let mut restarts: Vec<Instant> = vec![];
     let mut router = spawn_router(paths, cfg)?;
     let mut last_sweep = Instant::now();
@@ -155,6 +155,10 @@ fn spawn_router(paths: &Paths, cfg: &Config) -> Result<Child> {
     cmd.arg("--host").arg(&cfg.host).arg("--port").arg(cfg.port.to_string());
     cmd.arg("--models-preset").arg(&paths.presets);
     cmd.arg("--models-max").arg(cfg.models_max.to_string());
+    // Reachable from other computers: every request needs the key (made on first use, see Config::api_key).
+    if cfg.api_key(paths)?.is_some() {
+        cmd.arg("--api-key-file").arg(&paths.api_key);
+    }
     if cfg.idle_unload_minutes > 0 {
         cmd.arg("--sleep-idle-seconds").arg((cfg.idle_unload_minutes * 60).to_string());
     }

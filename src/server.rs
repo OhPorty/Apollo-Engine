@@ -10,6 +10,8 @@ use std::time::Duration;
 pub struct Server {
     base: String,
     http: reqwest::blocking::Client,
+    /// Sent with every request while the server needs a key (it listens beyond this computer).
+    key: Option<String>,
 }
 
 #[derive(Deserialize, Debug, Clone)]
@@ -38,11 +40,22 @@ pub struct Status {
 
 impl Server {
     pub fn new(base: &str) -> Result<Self> {
-        Ok(Server { base: base.trim_end_matches('/').to_string(), http: crate::util::http()? })
+        Ok(Server { base: base.trim_end_matches('/').to_string(), http: crate::util::http()?, key: None })
+    }
+
+    /// The server Apollo runs, as its settings say: its address, and its key when it needs one.
+    pub fn of(paths: &crate::paths::Paths, cfg: &crate::config::Config) -> Result<Self> {
+        Ok(Server { key: cfg.api_key(paths)?, ..Server::new(&cfg.base_url())? })
+    }
+
+    /// A request with the key, when there is one.
+    fn request(&self, method: reqwest::Method, url: String) -> reqwest::blocking::RequestBuilder {
+        let r = self.http.request(method, url);
+        if let Some(k) = &self.key { r.bearer_auth(k) } else { r }
     }
 
     pub fn healthy(&self) -> bool {
-        self.http.get(format!("{}/health", self.base)).timeout(Duration::from_secs(2)).send().is_ok_and(|r| r.status().is_success())
+        self.request(reqwest::Method::GET, format!("{}/health", self.base)).timeout(Duration::from_secs(2)).send().is_ok_and(|r| r.status().is_success())
     }
 
     /// `reload` makes the router read its model sources and presets again.
@@ -52,7 +65,7 @@ impl Server {
             data: Vec<Model>,
         }
         let url = format!("{}/models{}", self.base, if reload { "?reload=1" } else { "" });
-        let list: List = self.http.get(url).timeout(Duration::from_secs(30)).send()?.error_for_status()?.json()?;
+        let list: List = self.request(reqwest::Method::GET, url).timeout(Duration::from_secs(30)).send()?.error_for_status()?.json()?;
         Ok(list.data)
     }
 
@@ -89,19 +102,19 @@ impl Server {
     }
 
     pub fn delete(&self, model: &str) -> Result<()> {
-        let r = self.http.delete(format!("{}/models", self.base)).query(&[("model", model)]).send()?;
+        let r = self.request(reqwest::Method::DELETE, format!("{}/models", self.base)).query(&[("model", model)]).send()?;
         check(r)
     }
 
     fn post(&self, path: &str, body: Value) -> Result<()> {
-        let r = self.http.post(format!("{}{path}", self.base)).json(&body).timeout(Duration::from_secs(600)).send()?;
+        let r = self.request(reqwest::Method::POST, format!("{}{path}", self.base)).json(&body).timeout(Duration::from_secs(600)).send()?;
         check(r)
     }
 
     /// Download a model (and its sidecars, such as the vision projector), showing progress until it is done.
     pub fn download(&self, model: &str, sidecars: &[&str]) -> Result<()> {
         // Listen first, so no event is missed.
-        let events = self.http.get(format!("{}/models/sse", self.base)).send()?.error_for_status()?;
+        let events = self.request(reqwest::Method::GET, format!("{}/models/sse", self.base)).send()?.error_for_status()?;
         self.post("/models", json!({ "model": model, "sidecars": sidecars })).context("the server didn't start the download")?;
         let mut last_line = String::new();
         for line in std::io::BufReader::new(events).lines() {

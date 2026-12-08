@@ -169,7 +169,7 @@ fn restart_note(paths: &Paths) -> &'static str {
 
 /// The running server, started first if it isn't running.
 fn connect(paths: &Paths, cfg: &Config) -> Result<Server> {
-    let s = Server::new(&cfg.base_url())?;
+    let s = Server::of(paths, cfg)?;
     if daemon::running(paths).is_none() {
         daemon::start(paths, cfg)?;
     } else if !s.healthy() {
@@ -202,7 +202,10 @@ fn status(paths: &Paths, cfg: &Config) -> Result<()> {
         None => println!("Server: not running (start it with `apollo serve`)"),
         Some(pid) => {
             println!("Server: running (process {pid}) at {}, OpenAI-compatible API at {}/v1", cfg.base_url(), cfg.base_url());
-            let s = Server::new(&cfg.base_url())?;
+            if cfg.reachable() {
+                println!("Reachable from other computers (listening on {}:{}); every request needs the key in {}", cfg.host, cfg.port, paths.api_key.display());
+            }
+            let s = Server::of(paths, cfg)?;
             let loaded: Vec<String> = s.models(false)?.into_iter().filter(|m| m.status.value != "unloaded").map(|m| format!("{} ({})", m.id, m.status.value)).collect();
             println!("Loaded: {}", if loaded.is_empty() { "nothing".into() } else { loaded.join(", ") });
         }

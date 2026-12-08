@@ -93,7 +93,8 @@ Everything lives in `~/.apollo` (or `$APOLLO_HOME`):
 
 | | |
 |---|---|
-| `config.toml` | your settings: port, idle time, how many models at once, a Hugging Face token, llama-server settings for every model (`[defaults]`) or for one (`[models."owner/repo:QUANT"]`). Written with explanations the first time, never rewritten. |
+| `config.toml` | your settings: where it listens (`host`), port, idle time, how many models at once, a Hugging Face token, llama-server settings for every model (`[defaults]`) or for one (`[models."owner/repo:QUANT"]`). Written with explanations the first time, never rewritten. |
+| `api-key` | the key every request needs once `host` lets other computers in (`"0.0.0.0"` for your network): made on first use, readable by you only. Send it as `Authorization: Bearer <key>`, to llama-server and to the window port |
 | `models.toml` | the recommended settings Apollo found for each model, with their sources |
 | `presets.ini` | generated from the two for llama-server |
 | `engines/` | installed llama.cpp builds; `current` points at the one in use |

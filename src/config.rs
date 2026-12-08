@@ -9,7 +9,8 @@ use std::collections::BTreeMap;
 #[derive(Deserialize, Clone)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
-    /// Where the server listens. Keep 127.0.0.1 unless other computers should reach it.
+    /// Where the server listens. Keep 127.0.0.1 unless other computers should reach it; anywhere else, every request
+    /// needs the key in ~/.apollo/api-key.
     pub host: String,
     pub port: u16,
     /// Minutes without a request before a model is unloaded from memory (0 keeps models loaded).
@@ -57,7 +58,8 @@ impl Default for EngineConfig {
 
 const TEMPLATE: &str = r#"# Apollo's settings. Changes apply on the next `apollo serve` (or `apollo stop` then `apollo serve`).
 
-# Where the server listens. Keep 127.0.0.1 unless other computers should reach it.
+# Where the server listens. Keep 127.0.0.1 unless other computers should reach it. Listening anywhere else ("0.0.0.0"
+# for your network), every request needs the key Apollo keeps in ~/.apollo/api-key: send it as "Authorization: Bearer <key>".
 host = "127.0.0.1"
 port = 11435
 
@@ -99,8 +101,57 @@ impl Config {
         self.hf_token.clone().or_else(|| std::env::var("HF_TOKEN").ok()).filter(|t| !t.trim().is_empty())
     }
 
+    /// Whether other computers can reach the server (it listens on more than this computer's own address).
+    pub fn reachable(&self) -> bool {
+        !matches!(self.host.as_str(), "127.0.0.1" | "localhost" | "::1")
+    }
+
+    /// The key every request needs when other computers can reach the server: made once, kept in ~/.apollo/api-key
+    /// (readable by its owner only). None while the server only listens on this computer.
+    pub fn api_key(&self, paths: &Paths) -> Result<Option<String>> {
+        if !self.reachable() {
+            return Ok(None);
+        }
+        if let Ok(k) = std::fs::read_to_string(&paths.api_key)
+            && !k.trim().is_empty()
+        {
+            return Ok(Some(k.trim().to_string()));
+        }
+        let mut bytes = [0u8; 24];
+        std::io::Read::read_exact(&mut std::fs::File::open("/dev/urandom")?, &mut bytes)?;
+        let key: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&paths.api_key).with_context(|| format!("can't write {}", paths.api_key.display()))?;
+        std::io::Write::write_all(&mut f, format!("{key}\n").as_bytes())?;
+        Ok(Some(key))
+    }
+
     pub fn base_url(&self) -> String {
         let host = if self.host == "0.0.0.0" { "127.0.0.1" } else { &self.host };
         format!("http://{host}:{}", self.port)
+    }
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn a_key_only_when_other_computers_can_reach_it_made_once_and_private() {
+        let root = std::env::temp_dir().join(format!("apollo-key-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut paths = Paths::new().unwrap();
+        paths.api_key = root.join("api-key");
+        let mut cfg = Config::default();
+        assert_eq!(cfg.api_key(&paths).unwrap(), None, "this computer only: no key");
+        assert!(!paths.api_key.exists());
+        cfg.host = "0.0.0.0".into();
+        let key = cfg.api_key(&paths).unwrap().unwrap();
+        assert_eq!(key.len(), 48);
+        assert_eq!(std::fs::metadata(&paths.api_key).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(cfg.api_key(&paths).unwrap().unwrap(), key, "the same key every time");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

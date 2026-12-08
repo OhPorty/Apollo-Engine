@@ -20,6 +20,8 @@ pub struct Paths {
     /// The context window apps asked each model to run with (see control.rs).
     pub windows: PathBuf,
     pub pid: PathBuf,
+    /// The key apps send when Apollo listens beyond this computer (see Config::api_key).
+    pub api_key: PathBuf,
     /// Source checkouts for engines built here.
     pub src: PathBuf,
 }
@@ -39,6 +41,7 @@ impl Paths {
             presets: root.join("presets.ini"),
             windows: root.join("windows.toml"),
             pid: root.join("apollo.pid"),
+            api_key: root.join("api-key"),
             src: root.join("src"),
             root,
         };

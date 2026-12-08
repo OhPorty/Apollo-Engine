@@ -57,20 +57,27 @@ fn answer(mut stream: TcpStream, paths: &Paths, cfg: &Config) -> Result<()> {
     let mut parts = line.split_whitespace();
     let (method, path) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
     let mut length = 0usize;
+    let mut auth = String::new();
     loop {
         let mut h = String::new();
         if reader.read_line(&mut h)? == 0 || h.trim().is_empty() {
             break;
         }
-        if let Some((k, v)) = h.split_once(':')
-            && k.trim().eq_ignore_ascii_case("content-length")
-        {
-            length = v.trim().parse().unwrap_or(0).min(64 * 1024);
+        if let Some((k, v)) = h.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                length = v.trim().parse().unwrap_or(0).min(64 * 1024);
+            } else if k.trim().eq_ignore_ascii_case("authorization") {
+                auth = v.trim().to_string();
+            }
         }
     }
     let mut body = vec![0u8; length];
     reader.read_exact(&mut body)?;
+    // Reachable from other computers: the same key as llama-server's.
+    let key = cfg.api_key(paths).ok().flatten();
+    let allowed = key.as_ref().is_none_or(|k| auth.strip_prefix("Bearer ").is_some_and(|a| a.trim() == k));
     let (status, reply) = match (method, path) {
+        _ if !allowed => (401, json!({ "error": { "message": "send Apollo's key: Authorization: Bearer <the key in ~/.apollo/api-key>" } })),
         ("GET", "/apollo") => (200, json!({ "apollo": env!("CARGO_PKG_VERSION") })),
         ("POST", "/window") => match serde_json::from_slice::<Value>(&body).map_err(anyhow::Error::from).and_then(|b| window(paths, cfg, &b)) {
             Ok(v) => (200, v),
@@ -90,7 +97,7 @@ fn window(paths: &Paths, cfg: &Config, body: &Value) -> Result<Value> {
     if ctx != 0 && ctx < 2048 {
         bail!("a window of {ctx} tokens is too small (2048 at least)");
     }
-    let server = Server::new(&cfg.base_url())?;
+    let server = Server::of(paths, cfg)?;
     let m = server.models(false)?.into_iter().find(|m| m.id == model).with_context(|| format!("there's no model {model}"))?;
     let loaded = m.status.value != "unloaded";
     let running_ctx = m.meta.as_ref().and_then(|v| v["n_ctx"].as_u64());
