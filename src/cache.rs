@@ -66,3 +66,144 @@ pub fn model_file(paths: &Paths, id: &str) -> Option<PathBuf> {
 pub fn downloaded(paths: &Paths, id: &str) -> bool {
     model_file(paths, id).is_some()
 }
+
+/// Clear what updates on Hugging Face left behind. A repository updated there gets a new snapshot when it is pulled
+/// again, and the older snapshot keeps linking the files it replaced: a second copy of a 20 GB model, unused. For each
+/// file path, the newest snapshot's link is kept (the one `refs/main` names first, then the most recent) and older
+/// links to the same path go; a quantization only an older snapshot has stays. Then every downloaded file no snapshot
+/// links is removed, except unfinished downloads. Returns each repository's freed bytes.
+pub fn prune(paths: &Paths) -> Vec<(String, u64)> {
+    let mut freed = Vec::new();
+    for repo_dir in std::fs::read_dir(&paths.cache).into_iter().flatten().flatten().map(|e| e.path()) {
+        let Some(name) = repo_dir.file_name().map(|n| n.to_string_lossy().into_owned()) else { continue };
+        let Some(repo) = name.strip_prefix("models--") else { continue };
+        let bytes = prune_repo(&repo_dir);
+        if bytes > 0 {
+            freed.push((repo.replacen("--", "/", 1), bytes));
+        }
+    }
+    freed
+}
+
+fn prune_repo(repo_dir: &Path) -> u64 {
+    let snaps_dir = repo_dir.join("snapshots");
+    let blobs_dir = repo_dir.join("blobs");
+    // Newest first: the snapshots the refs name, then by when they were made.
+    let named: Vec<String> = std::fs::read_dir(repo_dir.join("refs")).into_iter().flatten().flatten().filter_map(|r| std::fs::read_to_string(r.path()).ok()).map(|s| s.trim().to_string()).collect();
+    let mut snaps: Vec<(bool, std::time::SystemTime, PathBuf)> = std::fs::read_dir(&snaps_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .map(|e| {
+            let named = named.iter().any(|n| e.file_name().to_string_lossy() == *n);
+            (named, e.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH), e.path())
+        })
+        .collect();
+    snaps.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+
+    let mut seen = std::collections::HashSet::new();
+    for (_, _, snap) in &snaps {
+        for link in snapshot_files_in(snap) {
+            let rel = link.strip_prefix(snap).map(Path::to_path_buf).unwrap_or_default();
+            if !seen.insert(rel) {
+                let _ = std::fs::remove_file(&link);
+            }
+        }
+        remove_empty_dirs(snap);
+    }
+
+    // The files the remaining links point at.
+    let mut used = std::collections::HashSet::new();
+    for (_, _, snap) in &snaps {
+        for link in snapshot_files_in(snap) {
+            if let Ok(target) = std::fs::canonicalize(&link) {
+                used.insert(target);
+            }
+        }
+    }
+    let mut bytes = 0;
+    for blob in std::fs::read_dir(&blobs_dir).into_iter().flatten().flatten().map(|e| e.path()) {
+        let name = blob.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        if name.ends_with(".downloadInProgress") || !blob.is_file() {
+            continue;
+        }
+        if std::fs::canonicalize(&blob).is_ok_and(|b| !used.contains(&b)) {
+            let size = std::fs::metadata(&blob).map(|m| m.len()).unwrap_or(0);
+            if std::fs::remove_file(&blob).is_ok() {
+                bytes += size;
+            }
+        }
+    }
+    bytes
+}
+
+/// The files of one snapshot (links to blobs), subfolders included.
+fn snapshot_files_in(snap: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let mut dirs = vec![snap.to_path_buf()];
+    while let Some(d) = dirs.pop() {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            let p = e.path();
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                dirs.push(p);
+            } else {
+                files.push(p);
+            }
+        }
+    }
+    files
+}
+
+/// Remove the folders left empty under `dir`, and `dir` itself if nothing is left.
+fn remove_empty_dirs(dir: &Path) {
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if e.file_type().is_ok_and(|t| t.is_dir()) {
+            remove_empty_dirs(&e.path());
+        }
+    }
+    let _ = std::fs::remove_dir(dir); // fails, as it should, while anything is in it
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn prune_drops_replaced_copies_and_keeps_the_rest() {
+        let cache = std::env::temp_dir().join(format!("apollo-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cache);
+        let repo = cache.join("models--o--m-GGUF");
+        let blobs = repo.join("blobs");
+        std::fs::create_dir_all(&blobs).unwrap();
+        for (name, size) in [("old1", 4), ("new1", 5), ("part2", 3), ("q8only", 2), ("abc.downloadInProgress", 1)] {
+            std::fs::write(blobs.join(name), vec![0u8; size]).unwrap();
+        }
+        let link = |snap: &str, rel: &str, blob: &str| {
+            let p = repo.join("snapshots").join(snap).join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            symlink(blobs.join(blob), &p).unwrap();
+        };
+        // An older snapshot (Q4 part 1 since replaced, Q4 part 2 unchanged, a Q8 pulled only back then)...
+        link("aaa", "Q4/m-00001.gguf", "old1");
+        link("aaa", "Q4/m-00002.gguf", "part2");
+        link("aaa", "m-Q8.gguf", "q8only");
+        // ...and the current one, which refs/main names.
+        link("bbb", "Q4/m-00001.gguf", "new1");
+        link("bbb", "Q4/m-00002.gguf", "part2");
+        std::fs::create_dir_all(repo.join("refs")).unwrap();
+        std::fs::write(repo.join("refs/main"), "bbb").unwrap();
+
+        let mut paths = Paths::new().unwrap();
+        paths.cache = cache.clone();
+        assert_eq!(prune(&paths), vec![("o/m-GGUF".to_string(), 4)]);
+        let left: std::collections::BTreeSet<String> = std::fs::read_dir(&blobs).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(left, ["abc.downloadInProgress", "new1", "part2", "q8only"].map(String::from).into());
+        assert!(repo.join("snapshots/aaa/m-Q8.gguf").exists(), "a quantization only the older snapshot has stays");
+        assert!(!repo.join("snapshots/aaa/Q4").exists(), "the older snapshot's replaced folder goes");
+        assert!(repo.join("snapshots/bbb/Q4/m-00001.gguf").exists());
+        assert_eq!(prune(&paths), vec![], "nothing more the second time");
+        std::fs::remove_dir_all(&cache).unwrap();
+    }
+}

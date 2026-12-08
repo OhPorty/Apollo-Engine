@@ -98,6 +98,10 @@ pub fn run(paths: &Paths, cfg: &Config) -> Result<()> {
 }
 
 fn supervise(paths: &Paths, cfg: &Config) -> Result<()> {
+    // Copies of model files that an update on Hugging Face replaced go (nothing is downloading yet).
+    for (repo, bytes) in crate::cache::prune(paths) {
+        log(&format!("removed {:.1} GB of {repo} that a newer download replaced", bytes as f64 / 1e9));
+    }
     // What was kept for models that are no longer downloaded goes: llama-server would list them as models.
     match presets::prune(paths) {
         Ok(gone) if !gone.is_empty() => log(&format!("forgot models that are no longer downloaded: {}", gone.join(", "))),

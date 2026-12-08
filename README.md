@@ -97,7 +97,7 @@ Everything lives in `~/.apollo` (or `$APOLLO_HOME`):
 | `models.toml` | the recommended settings Apollo found for each model, with their sources |
 | `presets.ini` | generated from the two for llama-server |
 | `engines/` | installed llama.cpp builds; `current` points at the one in use |
-| `models/` | downloaded models, in llama.cpp's own cache layout |
+| `models/` | downloaded models, in llama.cpp's own cache layout; files a newer download of the same model replaced are removed after each pull and when the server starts |
 | `logs/apollo.log` | the server's log |
 
 ## Building

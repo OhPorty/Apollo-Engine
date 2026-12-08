@@ -353,6 +353,10 @@ fn pull(paths: &Paths, cfg: &Config, spec: &str, vision: bool, mtp: bool) -> Res
     records.save(paths)?;
     presets::write(paths, cfg, &records)?;
     s.models(true)?;
+    // Files this download replaced (the repository was updated since the last pull) go.
+    for (repo, bytes) in cache::prune(paths) {
+        println!("Removed {:.1} GB of {repo} that this download replaced.", bytes as f64 / 1e9);
+    }
     let with: Vec<&str> = [("mmproj", "vision"), ("mtp", "an MTP head")].iter().filter(|(k, _)| m.sidecars.iter().any(|x| x == k)).map(|(_, n)| *n).collect();
     println!("{} is ready{}.", m.id, if with.is_empty() { String::new() } else { format!(", with {}", with.join(" and ")) });
     show(paths, cfg, &m.id)
