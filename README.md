@@ -76,6 +76,7 @@ Then point any OpenAI-compatible client at `http://127.0.0.1:11435/v1`, with the
 | `apollo serve [--foreground]` | start the server (in the background, or in the foreground for systemd) |
 | `apollo stop` | stop it and unload every model |
 | `apollo status` | the llama.cpp build in use, the server, loaded models |
+| `apollo key` | the key apps send once other computers can reach the server (`host` in config.toml) |
 | `apollo pull owner/repo[:QUANT] [--no-vision] [--no-mtp]` | download a model, with its vision projector and MTP head; running it again on a downloaded model refreshes its settings |
 | `apollo list` / `apollo ps` | downloaded / loaded models |
 | `apollo show <model>` | files, settings and their sources |
@@ -94,7 +95,7 @@ Everything lives in `~/.apollo` (or `$APOLLO_HOME`):
 | | |
 |---|---|
 | `config.toml` | your settings: where it listens (`host`), port, idle time, how many models at once, a Hugging Face token, llama-server settings for every model (`[defaults]`) or for one (`[models."owner/repo:QUANT"]`). Written with explanations the first time, never rewritten. |
-| `api-key` | the key every request needs once `host` lets other computers in (`"0.0.0.0"` for your network): made on first use, readable by you only. Send it as `Authorization: Bearer <key>`, to llama-server and to the window port |
+| `api-key` | the key every request needs once `host` lets other computers in (`"0.0.0.0"` for your network): made on first use, readable by you only; `apollo key` prints it. Send it as `Authorization: Bearer <key>`, to llama-server and to the window port |
 | `models.toml` | the recommended settings Apollo found for each model, with their sources |
 | `presets.ini` | generated from the two for llama-server |
 | `engines/` | installed llama.cpp builds; `current` points at the one in use |

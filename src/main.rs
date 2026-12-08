@@ -38,6 +38,8 @@ enum Cmd {
     Stop,
     /// Whether the server runs, with which llama.cpp build, and which models are loaded
     Status,
+    /// The key apps send (Authorization: Bearer <key>) when other computers can reach the server
+    Key,
     /// Download a model from Hugging Face with its vision projector and MTP head, and look up its recommended settings
     Pull {
         /// owner/repo, or owner/repo:QUANT (e.g. unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q4_K_XL)
@@ -105,6 +107,7 @@ fn run() -> Result<()> {
         Cmd::Serve { foreground: false } => daemon::start(&paths, &cfg),
         Cmd::Stop => daemon::stop(&paths),
         Cmd::Status => status(&paths, &cfg),
+        Cmd::Key => key(&paths, &cfg),
         Cmd::Pull { model, no_vision, no_mtp } => pull(&paths, &cfg, &model, !no_vision, !no_mtp),
         Cmd::List => list(&paths, &cfg, false),
         Cmd::Ps => list(&paths, &cfg, true),
@@ -363,6 +366,16 @@ fn pull(paths: &Paths, cfg: &Config, spec: &str, vision: bool, mtp: bool) -> Res
     let with: Vec<&str> = [("mmproj", "vision"), ("mtp", "an MTP head")].iter().filter(|(k, _)| m.sidecars.iter().any(|x| x == k)).map(|(_, n)| *n).collect();
     println!("{} is ready{}.", m.id, if with.is_empty() { String::new() } else { format!(", with {}", with.join(" and ")) });
     show(paths, cfg, &m.id)
+}
+
+/// Print the key apps send, on its own line so it can be copied or piped. Without one (the server only listens on
+/// this computer), say so on stderr and how to let other computers in.
+fn key(paths: &Paths, cfg: &Config) -> Result<()> {
+    match cfg.api_key(paths)? {
+        Some(k) => println!("{k}"),
+        None => eprintln!("No key: Apollo only listens on this computer ({}). Set host = \"0.0.0.0\" in {} to let your network in; requests then need a key, which this prints.", cfg.host, paths.config.display()),
+    }
+    Ok(())
 }
 
 /// Whether the server's name for a model is the one pulled: it shortens some quantization names (UD-Q4_K_M to Q4_K_M).
