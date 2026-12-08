@@ -39,7 +39,11 @@ enum Cmd {
     /// Whether the server runs, with which llama.cpp build, and which models are loaded
     Status,
     /// The key apps send (Authorization: Bearer <key>) when other computers can reach the server
-    Key,
+    Key {
+        /// Replace it with a new one (restart the server, then give apps the new key)
+        #[arg(long)]
+        new: bool,
+    },
     /// Download a model from Hugging Face with its vision projector and MTP head, and look up its recommended settings
     Pull {
         /// owner/repo, or owner/repo:QUANT (e.g. unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q4_K_XL)
@@ -107,7 +111,7 @@ fn run() -> Result<()> {
         Cmd::Serve { foreground: false } => daemon::start(&paths, &cfg),
         Cmd::Stop => daemon::stop(&paths),
         Cmd::Status => status(&paths, &cfg),
-        Cmd::Key => key(&paths, &cfg),
+        Cmd::Key { new } => key(&paths, &cfg, new),
         Cmd::Pull { model, no_vision, no_mtp } => pull(&paths, &cfg, &model, !no_vision, !no_mtp),
         Cmd::List => list(&paths, &cfg, false),
         Cmd::Ps => list(&paths, &cfg, true),
@@ -370,7 +374,15 @@ fn pull(paths: &Paths, cfg: &Config, spec: &str, vision: bool, mtp: bool) -> Res
 
 /// Print the key apps send, on its own line so it can be copied or piped. Without one (the server only listens on
 /// this computer), say so on stderr and how to let other computers in.
-fn key(paths: &Paths, cfg: &Config) -> Result<()> {
+fn key(paths: &Paths, cfg: &Config, new: bool) -> Result<()> {
+    if new {
+        if !cfg.reachable() {
+            bail!("Apollo only listens on this computer ({}), so it has no key to replace.", cfg.host);
+        }
+        println!("{}", cfg.new_api_key(paths)?);
+        eprintln!("A new key. The old one works until the server restarts: sudo systemctl restart apollo (or apollo stop, then apollo serve). Then give the apps that use Apollo the new key.");
+        return Ok(());
+    }
     match cfg.api_key(paths)? {
         Some(k) => println!("{k}"),
         None => eprintln!("No key: Apollo only listens on this computer ({}). Set host = \"0.0.0.0\" in {} to let your network in; requests then need a key, which this prints.", cfg.host, paths.config.display()),

@@ -50,6 +50,20 @@ impl Default for Config {
     }
 }
 
+/// A new random key in ~/.apollo/api-key, readable by its owner only: written beside it, then swapped in.
+fn write_new_key(paths: &Paths) -> Result<String> {
+    let mut bytes = [0u8; 24];
+    std::io::Read::read_exact(&mut std::fs::File::open("/dev/urandom")?, &mut bytes)?;
+    let key: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    use std::os::unix::fs::OpenOptionsExt;
+    let tmp = paths.api_key.with_extension("new");
+    let _ = std::fs::remove_file(&tmp);
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp).with_context(|| format!("can't write {}", tmp.display()))?;
+    std::io::Write::write_all(&mut f, format!("{key}\n").as_bytes())?;
+    std::fs::rename(&tmp, &paths.api_key)?;
+    Ok(key)
+}
+
 impl Default for EngineConfig {
     fn default() -> Self {
         EngineConfig { backend: "auto".into(), keep: 3 }
@@ -117,13 +131,12 @@ impl Config {
         {
             return Ok(Some(k.trim().to_string()));
         }
-        let mut bytes = [0u8; 24];
-        std::io::Read::read_exact(&mut std::fs::File::open("/dev/urandom")?, &mut bytes)?;
-        let key: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&paths.api_key).with_context(|| format!("can't write {}", paths.api_key.display()))?;
-        std::io::Write::write_all(&mut f, format!("{key}\n").as_bytes())?;
-        Ok(Some(key))
+        Ok(Some(write_new_key(paths)?))
+    }
+
+    /// Replace the key with a new one (the old one stops working when the server next starts). Returns it.
+    pub fn new_api_key(&self, paths: &Paths) -> Result<String> {
+        write_new_key(paths)
     }
 
     pub fn base_url(&self) -> String {
@@ -152,6 +165,10 @@ mod key_tests {
         assert_eq!(key.len(), 48);
         assert_eq!(std::fs::metadata(&paths.api_key).unwrap().permissions().mode() & 0o777, 0o600);
         assert_eq!(cfg.api_key(&paths).unwrap().unwrap(), key, "the same key every time");
+        let fresh = cfg.new_api_key(&paths).unwrap();
+        assert_ne!(fresh, key);
+        assert_eq!(cfg.api_key(&paths).unwrap().unwrap(), fresh, "the new key from then on");
+        assert_eq!(std::fs::metadata(&paths.api_key).unwrap().permissions().mode() & 0o777, 0o600);
         std::fs::remove_dir_all(&root).unwrap();
     }
 }

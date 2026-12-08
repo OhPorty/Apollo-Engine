@@ -76,7 +76,7 @@ Then point any OpenAI-compatible client at `http://127.0.0.1:11435/v1`, with the
 | `apollo serve [--foreground]` | start the server (in the background, or in the foreground for systemd) |
 | `apollo stop` | stop it and unload every model |
 | `apollo status` | the llama.cpp build in use, the server, loaded models |
-| `apollo key` | the key apps send once other computers can reach the server (`host` in config.toml) |
+| `apollo key [--new]` | the key apps send once other computers can reach the server (`host` in config.toml); `--new` replaces it (restart the server, then give apps the new one) |
 | `apollo pull owner/repo[:QUANT] [--no-vision] [--no-mtp]` | download a model, with its vision projector and MTP head; running it again on a downloaded model refreshes its settings |
 | `apollo list` / `apollo ps` | downloaded / loaded models |
 | `apollo show <model>` | files, settings and their sources |
