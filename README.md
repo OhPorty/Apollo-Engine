@@ -79,6 +79,7 @@ Then point any OpenAI-compatible client at `http://127.0.0.1:11435/v1`, with the
 | `apollo key [--new]` | the key apps send once other computers can reach the server (`host` in config.toml); `--new` replaces it (restart the server, then give apps the new one) |
 | `apollo pull owner/repo[:QUANT] [--no-vision] [--no-mtp]` | download a model, with its vision projector and MTP head; running it again on a downloaded model refreshes its settings |
 | `apollo list` / `apollo ps` | downloaded / loaded models |
+| `apollo top [-n secs]` | loaded models and GPU memory, redrawn every second until Ctrl+C (like `watch -n 1 apollo ps`) |
 | `apollo show <model>` | files, settings and their sources |
 | `apollo load <model>` / `apollo unload <model>` | load now / unload now |
 | `apollo rm <model>` | delete a downloaded model |

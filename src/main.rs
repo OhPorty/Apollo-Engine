@@ -59,6 +59,12 @@ enum Cmd {
     List,
     /// List loaded models
     Ps,
+    /// Loaded models and GPU memory, redrawn every second until Ctrl+C (like `watch -n 1 apollo ps`)
+    Top {
+        /// Seconds between redraws
+        #[arg(short = 'n', long, default_value_t = 1.0)]
+        interval: f64,
+    },
     /// A model's files and settings, and where the settings come from
     Show { model: String },
     /// Load a model now, instead of on its first request
@@ -115,6 +121,7 @@ fn run() -> Result<()> {
         Cmd::Pull { model, no_vision, no_mtp } => pull(&paths, &cfg, &model, !no_vision, !no_mtp),
         Cmd::List => list(&paths, &cfg, false),
         Cmd::Ps => list(&paths, &cfg, true),
+        Cmd::Top { interval } => top(&paths, &cfg, interval),
         Cmd::Show { model } => show(&paths, &cfg, &model),
         Cmd::Load { model } => {
             let s = connect(&paths, &cfg)?;
@@ -223,8 +230,20 @@ fn status(paths: &Paths, cfg: &Config) -> Result<()> {
 
 fn list(paths: &Paths, cfg: &Config, loaded_only: bool) -> Result<()> {
     let s = connect(paths, cfg)?;
+    let rows = rows(paths, &s.models(true)?, loaded_only);
+    if rows.is_empty() {
+        println!("{}", if loaded_only { "No model is loaded." } else { "No models yet. Download one with `apollo pull owner/repo`." });
+    }
+    for r in rows {
+        println!("{r}");
+    }
+    Ok(())
+}
+
+/// One line per model: name, size on disk, vision, context window (the one it runs with, while loaded), state.
+fn rows(paths: &Paths, models: &[server::Model], loaded_only: bool) -> Vec<String> {
     let mut rows = vec![];
-    for m in s.models(true)? {
+    for m in models {
         if loaded_only && m.status.value == "unloaded" {
             continue;
         }
@@ -232,18 +251,80 @@ fn list(paths: &Paths, cfg: &Config, loaded_only: bool) -> Result<()> {
         let vision = m.sidecars.iter().any(|s| s == "mmproj")
             || m.architecture.as_ref().and_then(|a| a["input_modalities"].as_array()).is_some_and(|i| i.iter().any(|v| v == "image"));
         let state = if m.status.failed { format!("{} (last load failed)", m.status.value) } else { m.status.value.clone() };
-        let ctx = m.context_length.map(|c| format!("{}k ctx", c / 1024)).unwrap_or_default();
-        rows.push((m.id, size, format!("{:<6}  {ctx:>9}", if vision { "vision" } else { "" }), state));
-    }
-    if rows.is_empty() {
-        println!("{}", if loaded_only { "No model is loaded." } else { "No models yet. Download one with `apollo pull owner/repo`." });
-        return Ok(());
+        let window = m.meta.as_ref().and_then(|v| v["n_ctx"].as_u64()).or(m.context_length);
+        let ctx = window.map(|c| format!("{}k ctx", c / 1024)).unwrap_or_default();
+        rows.push((m.id.as_str(), size, format!("{:<6}  {ctx:>9}", if vision { "vision" } else { "" }), state));
     }
     let w = rows.iter().map(|r| r.0.len()).max().unwrap_or(0);
-    for (id, size, vision, state) in rows {
-        println!("{id:<w$}  {size:>9}  {vision:<6}  {state}");
+    rows.into_iter().map(|(id, size, vision, state)| format!("{id:<w$}  {size:>9}  {vision:<6}  {state}")).collect()
+}
+
+/// `apollo ps` redrawn in place until Ctrl+C. It only watches: a stopped server is shown as stopped, not started.
+fn top(paths: &Paths, cfg: &Config, interval: f64) -> Result<()> {
+    use std::io::Write;
+    if !(interval >= 0.1) {
+        bail!("the interval is at least 0.1 seconds");
     }
-    Ok(())
+    let s = Server::of(paths, cfg)?;
+    loop {
+        let mut lines = vec![format!("Apollo  {}  (every {interval}s, Ctrl+C to stop)", clock()), String::new()];
+        lines.extend(gpu_memory());
+        match daemon::running(paths) {
+            None => lines.push("Server: not running (start it with `apollo serve`)".into()),
+            Some(_) => match s.models(false) {
+                Err(_) => lines.push(format!("Server: running, but doesn't answer at {}", cfg.base_url())),
+                Ok(models) => {
+                    let rows = rows(paths, &models, true);
+                    lines.push(String::new());
+                    if rows.is_empty() {
+                        lines.push("No model is loaded.".into());
+                    }
+                    lines.extend(rows);
+                }
+            },
+        }
+        // Home, each line over the old one, then clear what's left: no blank flash between frames.
+        let mut frame = String::from("\x1b[H");
+        for l in &lines {
+            frame.push_str(l);
+            frame.push_str("\x1b[K\n");
+        }
+        frame.push_str("\x1b[J");
+        let mut out = std::io::stdout().lock();
+        out.write_all(frame.as_bytes())?;
+        out.flush()?;
+        drop(out);
+        std::thread::sleep(std::time::Duration::from_secs_f64(interval));
+    }
+}
+
+/// The local time of day, HH:MM:SS.
+fn clock() -> String {
+    let now = unsafe { libc::time(std::ptr::null_mut()) };
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    unsafe { libc::localtime_r(&now, &mut tm) };
+    format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec)
+}
+
+/// Each NVIDIA GPU's memory in use and how busy it is, when nvidia-smi is there to say.
+fn gpu_memory() -> Vec<String> {
+    let Some(out) = std::process::Command::new("nvidia-smi")
+        .args(["--query-gpu=name,memory.used,memory.total,utilization.gpu", "--format=csv,noheader,nounits"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+    else {
+        return vec![];
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split(',').map(str::trim).collect();
+            let [name, used, total, busy] = f.as_slice() else { return None };
+            let mib = |v: &str| v.parse::<u64>().ok().map(|m| util::human_bytes(m * 1024 * 1024));
+            Some(format!("GPU {name}: {} of {} memory, {busy}% busy", mib(used)?, mib(total)?))
+        })
+        .collect()
 }
 
 fn show(paths: &Paths, cfg: &Config, name: &str) -> Result<()> {
