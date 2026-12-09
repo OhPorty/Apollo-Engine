@@ -77,15 +77,29 @@ Then point any OpenAI-compatible client at `http://127.0.0.1:11435/v1`, with the
 | `apollo stop` | stop it and unload every model |
 | `apollo status` | the llama.cpp build in use, the server, loaded models |
 | `apollo key [--new]` | the key apps send once other computers can reach the server (`host` in config.toml); `--new` replaces it (restart the server, then give apps the new one) |
-| `apollo pull owner/repo[:QUANT] [--no-vision] [--no-mtp]` | download a model, with its vision projector and MTP head; running it again on a downloaded model refreshes its settings |
+| `apollo pull owner/repo[:QUANT]` | download a model; it asks first (see below). Again on a downloaded model, it asks again with the last answers as the defaults and refreshes its settings |
 | `apollo list` / `apollo ps` | downloaded / loaded models |
-| `apollo top [-n secs]` | loaded models and GPU memory, redrawn every second until Ctrl+C (like `watch -n 1 apollo ps`) |
+| `apollo top [-n secs]` | loaded models, system RAM and GPU memory, redrawn every second until Ctrl+C (like `watch -n 1 apollo ps`) |
 | `apollo show <model>` | files, settings and their sources |
 | `apollo load <model>` / `apollo unload <model>` | load now / unload now |
 | `apollo rm <model>` | delete a downloaded model |
 | `apollo engine update [--tag bNNNN]` | install the newest (or a given) official llama.cpp build and use it |
 | `apollo engine build [--tag bNNNN]` | build llama.cpp from source for this GPU and use it |
 | `apollo engine list` / `use <build>` / `rm <build>` | installed builds; switch; remove |
+
+`apollo pull` asks before it downloads anything, each question with a default that Enter takes:
+
+- the quantization, when none is named (sizes shown);
+- whether to download the vision projector, and whether to use multi-token prediction, when the model has them;
+- which n-gram table, for a model with one (Qwen4's "engram") whose repository also offers it at other precisions:
+  the one built in, or another, downloaded to `tables/` and given to llama-server with `--ple`. Every n-gram table
+  is read from the SSD as the model needs it (`lazy-mode = on`), never held in RAM or VRAM, so a more precise
+  table costs disk space, not memory;
+- the KV cache's precision: f16 (llama.cpp's default), q8_0 (half the memory) or q4_0 (a quarter).
+
+The answers are kept in `models.toml` and shown by `apollo show`. Flags answer ahead: `--no-vision`, `--no-mtp`,
+`--table Q8_0` (or `bundled`), `--kv q8_0`; `--yes` asks nothing and takes the defaults, as does a pull without a
+terminal (a script).
 
 A model can be named by any part of its name that matches only one model (`apollo show qwen3.6`).
 
@@ -100,6 +114,7 @@ Everything lives in `~/.apollo` (or `$APOLLO_HOME`):
 | `models.toml` | the recommended settings Apollo found for each model, with their sources |
 | `presets.ini` | generated from the two for llama-server |
 | `engines/` | installed llama.cpp builds; `current` points at the one in use |
+| `tables/` | n-gram tables chosen in place of the ones built into models; one no model uses any more is removed |
 | `models/` | downloaded models, in llama.cpp's own cache layout; files a newer download of the same model replaced are removed after each pull and when the server starts |
 | `logs/apollo.log` | the server's log |
 

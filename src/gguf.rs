@@ -46,6 +46,53 @@ pub fn metadata(path: &Path) -> Result<BTreeMap<String, Value>> {
     Ok(out)
 }
 
+/// The metadata a file's first bytes hold, as far as they go: enough for the model's own keys, which come before its
+/// vocabulary.
+pub fn metadata_prefix(r: &mut impl Read) -> BTreeMap<String, Value> {
+    let mut out = BTreeMap::new();
+    let mut read = || -> Result<()> {
+        let mut magic = [0u8; 4];
+        r.read_exact(&mut magic)?;
+        if &magic != b"GGUF" {
+            bail!("not a GGUF file");
+        }
+        u32_(r)?;
+        u64_(r)?;
+        let count = u64_(r)?;
+        for _ in 0..count {
+            let key = string(r)?;
+            let kind = u32_(r)?;
+            out.insert(key, value(r, kind)?);
+        }
+        Ok(())
+    };
+    let _ = read();
+    out
+}
+
+/// A ggml type number as llama.cpp names it (the common ones; others by number).
+pub fn type_name(kind: u32) -> String {
+    let name = match kind {
+        0 => "F32",
+        1 => "F16",
+        2 => "Q4_0",
+        3 => "Q4_1",
+        6 => "Q5_0",
+        7 => "Q5_1",
+        8 => "Q8_0",
+        10 => "Q2_K",
+        11 => "Q3_K",
+        12 => "Q4_K",
+        13 => "Q5_K",
+        14 => "Q6_K",
+        20 => "IQ4_NL",
+        23 => "IQ4_XS",
+        30 => "BF16",
+        _ => return format!("type {kind}"),
+    };
+    name.to_string()
+}
+
 /// Each tensor's name and weight format (its ggml type number), from the start of a GGUF file: the header holds the
 /// whole tensor list before any weights, so the first few megabytes are enough.
 pub fn tensor_types(r: &mut impl Read) -> Result<Vec<(String, u32)>> {

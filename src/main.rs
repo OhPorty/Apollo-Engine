@@ -1,14 +1,17 @@
 // Apollo: bare llama.cpp with the conveniences of Ollama.
 
+mod ask;
 mod cache;
 mod config;
 mod control;
 mod daemon;
 mod engine;
 mod gguf;
+mod hf;
 mod paths;
 mod presets;
 mod server;
+mod tables;
 mod util;
 
 use cache::{model_file, model_size};
@@ -44,7 +47,8 @@ enum Cmd {
         #[arg(long)]
         new: bool,
     },
-    /// Download a model from Hugging Face with its vision projector and MTP head, and look up its recommended settings
+    /// Download a model from Hugging Face, asking what to download with it and how to run it, and look up its
+    /// recommended settings. Pulled again, it asks again, with the last answers as the defaults.
     Pull {
         /// owner/repo, or owner/repo:QUANT (e.g. unsloth/Qwen3.6-35B-A3B-GGUF:UD-Q4_K_XL)
         model: String,
@@ -54,12 +58,21 @@ enum Cmd {
         /// Don't download or use a multi-token prediction (MTP) head for faster writing
         #[arg(long, alias = "nomtp")]
         no_mtp: bool,
+        /// The n-gram table to use, for a model that has one: its precision (Q8_0, say) or "bundled"
+        #[arg(long)]
+        table: Option<String>,
+        /// The KV cache's type, for K and V: f16 (llama.cpp's default), q8_0, q4_0, ...
+        #[arg(long)]
+        kv: Option<String>,
+        /// Ask nothing: take the defaults (the last answers, when it was pulled before)
+        #[arg(short, long)]
+        yes: bool,
     },
     /// List downloaded models
     List,
     /// List loaded models
     Ps,
-    /// Loaded models and GPU memory, redrawn every second until Ctrl+C (like `watch -n 1 apollo ps`)
+    /// Loaded models, system RAM and GPU memory, redrawn every second until Ctrl+C (like `watch -n 1 apollo ps`)
     Top {
         /// Seconds between redraws
         #[arg(short = 'n', long, default_value_t = 1.0)]
@@ -118,7 +131,10 @@ fn run() -> Result<()> {
         Cmd::Stop => daemon::stop(&paths),
         Cmd::Status => status(&paths, &cfg),
         Cmd::Key { new } => key(&paths, &cfg, new),
-        Cmd::Pull { model, no_vision, no_mtp } => pull(&paths, &cfg, &model, !no_vision, !no_mtp),
+        Cmd::Pull { model, no_vision, no_mtp, table, kv, yes } => {
+            let given = Given { vision: no_vision.then_some(false), mtp: no_mtp.then_some(false), table, kv };
+            pull(&paths, &cfg, &model, given, ask::interactive(yes))
+        }
         Cmd::List => list(&paths, &cfg, false),
         Cmd::Ps => list(&paths, &cfg, true),
         Cmd::Top { interval } => top(&paths, &cfg, interval),
@@ -230,7 +246,7 @@ fn status(paths: &Paths, cfg: &Config) -> Result<()> {
 
 fn list(paths: &Paths, cfg: &Config, loaded_only: bool) -> Result<()> {
     let s = connect(paths, cfg)?;
-    let rows = rows(paths, &s.models(true)?, loaded_only);
+    let rows = rows(paths, cfg, &s.models(true)?, loaded_only);
     if rows.is_empty() {
         println!("{}", if loaded_only { "No model is loaded." } else { "No models yet. Download one with `apollo pull owner/repo`." });
     }
@@ -241,13 +257,13 @@ fn list(paths: &Paths, cfg: &Config, loaded_only: bool) -> Result<()> {
 }
 
 /// One line per model: name, size on disk, vision, context window (the one it runs with, while loaded), state.
-fn rows(paths: &Paths, models: &[server::Model], loaded_only: bool) -> Vec<String> {
+fn rows(paths: &Paths, cfg: &Config, models: &[server::Model], loaded_only: bool) -> Vec<String> {
     let mut rows = vec![];
     for m in models {
         if loaded_only && m.status.value == "unloaded" {
             continue;
         }
-        let size = util::human_bytes(model_size(paths, &m.id));
+        let size = util::human_bytes(model_size(paths, &m.id) + tables::size_for(paths, cfg, &m.id));
         let vision = m.sidecars.iter().any(|s| s == "mmproj")
             || m.architecture.as_ref().and_then(|a| a["input_modalities"].as_array()).is_some_and(|i| i.iter().any(|v| v == "image"));
         let state = if m.status.failed { format!("{} (last load failed)", m.status.value) } else { m.status.value.clone() };
@@ -262,19 +278,20 @@ fn rows(paths: &Paths, models: &[server::Model], loaded_only: bool) -> Vec<Strin
 /// `apollo ps` redrawn in place until Ctrl+C. It only watches: a stopped server is shown as stopped, not started.
 fn top(paths: &Paths, cfg: &Config, interval: f64) -> Result<()> {
     use std::io::Write;
-    if !(interval >= 0.1) {
+    if interval.is_nan() || interval < 0.1 {
         bail!("the interval is at least 0.1 seconds");
     }
     let s = Server::of(paths, cfg)?;
     loop {
         let mut lines = vec![format!("Apollo  {}  (every {interval}s, Ctrl+C to stop)", clock()), String::new()];
+        lines.extend(ram());
         lines.extend(gpu_memory());
         match daemon::running(paths) {
             None => lines.push("Server: not running (start it with `apollo serve`)".into()),
             Some(_) => match s.models(false) {
                 Err(_) => lines.push(format!("Server: running, but doesn't answer at {}", cfg.base_url())),
                 Ok(models) => {
-                    let rows = rows(paths, &models, true);
+                    let rows = rows(paths, cfg, &models, true);
                     lines.push(String::new());
                     if rows.is_empty() {
                         lines.push("No model is loaded.".into());
@@ -306,6 +323,23 @@ fn clock() -> String {
     format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec)
 }
 
+/// System memory in use (what programs hold; the cache of files read from disk, such as n-gram table rows, is
+/// counted apart because the system gives it back as soon as anything needs it).
+fn ram() -> Option<String> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let kb = |key: &str| text.lines().find_map(|l| l.strip_prefix(key)?.trim().trim_end_matches(" kB").trim().parse::<u64>().ok()).map(|k| k * 1024);
+    let (total, available) = (kb("MemTotal:")?, kb("MemAvailable:")?);
+    let cached = kb("Cached:").unwrap_or(0) + kb("Buffers:").unwrap_or(0);
+    let swap = kb("SwapTotal:").unwrap_or(0).saturating_sub(kb("SwapFree:").unwrap_or(0));
+    Some(format!(
+        "RAM: {} of {} in use, {} file cache{}",
+        util::human_bytes(total.saturating_sub(available)),
+        util::human_bytes(total),
+        util::human_bytes(cached),
+        if swap > 0 { format!(", {} in swap", util::human_bytes(swap)) } else { String::new() }
+    ))
+}
+
 /// Each NVIDIA GPU's memory in use and how busy it is, when nvidia-smi is there to say.
 fn gpu_memory() -> Vec<String> {
     let Some(out) = std::process::Command::new("nvidia-smi")
@@ -335,7 +369,7 @@ fn show(paths: &Paths, cfg: &Config, name: &str) -> Result<()> {
     if let Some(p) = &m.path {
         println!("  file:     {p}");
     }
-    println!("  size:     {}", util::human_bytes(model_size(paths, &id)));
+    println!("  size:     {}", util::human_bytes(model_size(paths, &id) + tables::size_for(paths, cfg, &id)));
     if let Some(c) = m.context_length {
         println!("  context:  {c} tokens (the most the model takes; llama-server fits what memory allows)");
     }
@@ -384,15 +418,33 @@ fn model_spec(spec: &str) -> (String, Option<String>) {
     (repo, quant)
 }
 
-fn pull(paths: &Paths, cfg: &Config, spec: &str, vision: bool, mtp: bool) -> Result<()> {
+/// Answers given on the command line, so their questions aren't asked.
+struct Given {
+    vision: Option<bool>,
+    mtp: Option<bool>,
+    table: Option<String>,
+    kv: Option<String>,
+}
+
+fn pull(paths: &Paths, cfg: &Config, spec: &str, given: Given, asking: bool) -> Result<()> {
     let (repo, quant) = model_spec(spec);
     if repo.matches('/').count() != 1 {
         bail!("give a Hugging Face repository as owner/repo, or owner/repo:QUANT");
     }
+    if let Some(kv) = &given.kv
+        && !presets::KV_TYPES.contains(&kv.to_lowercase().as_str())
+    {
+        bail!("--kv takes one of: {}", presets::KV_TYPES.join(", "));
+    }
     let token = cfg.hf_token();
-    let files = hf_ggufs(&repo, token.as_deref())?;
+    let token = token.as_deref();
+    let tree = hf::tree(&repo, token)?;
+    let names: Vec<String> = tree.iter().map(|f| f.path.clone()).collect();
+    let files: Vec<(String, u64)> = tree.iter().filter(|f| f.path.ends_with(".gguf") && !f.path.rsplit('/').next().unwrap_or(&f.path).to_lowercase().starts_with("mmproj")).map(|f| (f.path.clone(), f.size)).collect();
     let quants = quants(&files);
     let others = |except: &str| quants.iter().filter(|(q, _)| q != except).map(|(q, s)| format!("{q} ({})", util::human_bytes(*s))).collect::<Vec<_>>().join(", ");
+
+    // The questions, all before anything is downloaded; the answers from the last pull are the defaults.
     let quant = match quant {
         Some(q) => {
             if !files.iter().any(|(f, _)| f.to_lowercase().contains(&q.to_lowercase())) {
@@ -401,52 +453,139 @@ fn pull(paths: &Paths, cfg: &Config, spec: &str, vision: bool, mtp: bool) -> Res
             q
         }
         None => {
-            let pick = PREFERRED.iter().find(|p| quants.iter().any(|(q, _)| q.eq_ignore_ascii_case(p))).map(|s| s.to_string()).or_else(|| quants.first().map(|(q, _)| q.clone()));
-            let Some(q) = pick else { bail!("{repo} has no GGUF files") };
-            println!("No quantization named; taking {q}. Others: {}", others(&q));
-            q
+            if quants.is_empty() {
+                bail!("{repo} has no GGUF files");
+            }
+            let pick = PREFERRED.iter().find_map(|p| quants.iter().position(|(q, _)| q.eq_ignore_ascii_case(p))).unwrap_or(0);
+            if asking {
+                let options: Vec<(String, String)> = quants.iter().map(|(q, s)| (q.clone(), util::human_bytes(*s))).collect();
+                quants[ask::choose(&format!("Which quantization of {repo}? Smaller is lighter and faster, larger more accurate."), &options, pick)?].0.clone()
+            } else {
+                let q = quants[pick].0.clone();
+                println!("No quantization named; taking {q}. Others: {}", others(&q));
+                q
+            }
         }
     };
     let id = format!("{repo}:{quant}");
+    let before = Records::load(paths)?.models.iter().find(|(k, _)| same_model(k, &id)).map(|(_, r)| r.chosen.clone()).unwrap_or_default();
+    let yes_no = |given: Option<bool>, before: Option<bool>, question: &str| -> Result<bool> {
+        match given {
+            Some(v) => Ok(v),
+            None if asking => ask::yes_no(question, before.unwrap_or(true)),
+            None => Ok(before.unwrap_or(true)),
+        }
+    };
+    let offered = |kind: &str| names.iter().any(|f| f.rsplit('/').next().unwrap_or(f).to_lowercase().starts_with(if kind == "mtp" { "mtp-" } else { kind }));
+    let first = file_for(&names, &quant);
+    let mut chosen = presets::Choices::default();
+
+    if offered("mmproj") {
+        chosen.vision = Some(yes_no(given.vision, before.vision, "Download the vision projector, so the model can read images?")?);
+    }
+    let built_in_mtp = first.as_deref().and_then(|f| hf::head(&repo, f, token, |r| Ok(gguf::metadata_prefix(r))).ok()).is_some_and(|m| m.iter().any(|(k, v)| k.ends_with(".nextn_predict_layers") && v.as_int().unwrap_or(0) > 0));
+    if offered("mtp") || built_in_mtp {
+        chosen.mtp = Some(yes_no(given.mtp, before.mtp, "Use multi-token prediction (MTP), for faster writing?")?);
+    }
+
+    // The n-gram table: the one built in, or one the repository offers at another precision.
+    let bundled = first.as_deref().and_then(|f| tables::bundled(&repo, f, token));
+    let tables_offered = tables::offered(&repo, &tree, token);
+    let alternatives: Vec<&tables::Table> = tables_offered.iter().filter(|t| Some(&t.kind) != bundled.as_ref()).collect();
+    let mut table = None;
+    if !alternatives.is_empty() {
+        let mut options: Vec<(String, String)> = vec![];
+        if let Some(b) = &bundled {
+            options.push(("bundled".into(), format!("{b}, the one built into the model's files (nothing more to download)")));
+        }
+        for t in &alternatives {
+            let quality = match t.kind.as_str() {
+                "BF16" | "F16" | "F32" => ", lossless",
+                "Q8_0" => ", nearly lossless",
+                _ => "",
+            };
+            options.push((t.kind.clone(), format!("{} to download{quality}", util::human_bytes(t.size))));
+        }
+        let find = |name: &str| options.iter().position(|(n, _)| n.eq_ignore_ascii_case(name));
+        let default = before.table.as_deref().and_then(find).or_else(|| find("Q8_0")).unwrap_or(0);
+        let pick = match &given.table {
+            Some(g) => find(g).ok_or_else(|| anyhow::anyhow!("--table takes one of: {}", options.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ")))?,
+            None if asking => ask::choose("Which n-gram table? It is read from the SSD as needed, so a larger one costs disk space, not memory.", &options, default)?,
+            None => default,
+        };
+        let name = options[pick].0.clone();
+        table = alternatives.into_iter().find(|t| t.kind == name);
+        chosen.table = Some(name);
+    } else if let Some(g) = &given.table
+        && !g.eq_ignore_ascii_case("bundled")
+    {
+        bail!("{repo} offers no n-gram table to choose");
+    }
+
+    let mut kv_options: Vec<(String, String)> = presets::KV_CHOICES.iter().map(|(k, a)| (k.to_string(), a.to_string())).collect();
+    let kv_before = before.kv.clone().unwrap_or_else(|| "f16".into());
+    if !kv_options.iter().any(|(k, _)| *k == kv_before) {
+        kv_options.push((kv_before.clone(), "chosen last time".into()));
+    }
+    chosen.kv = Some(match &given.kv {
+        Some(k) => k.to_lowercase(),
+        None if asking => {
+            let default = kv_options.iter().position(|(k, _)| *k == kv_before).unwrap_or(0);
+            kv_options[ask::choose("KV cache precision? It holds the context: every token in the window takes memory at this precision.", &kv_options, default)?].0.clone()
+        }
+        None => kv_before,
+    });
+    if asking {
+        println!();
+    }
+
     let s = connect(paths, cfg)?;
     // The sidecars wanted, and which of them the repository has (llama.cpp's names: mmproj*, mtp-*).
     let mut sidecars: Vec<&str> = vec![];
-    if vision {
+    if chosen.vision == Some(true) {
         sidecars.push("mmproj");
     }
-    if mtp {
+    if chosen.mtp == Some(true) && offered("mtp") {
         sidecars.push("mtp");
     }
-    let names = files_all(&repo, token.as_deref());
-    let offered = |kind: &str| names.iter().any(|f| f.rsplit('/').next().unwrap_or(f).to_lowercase().starts_with(if kind == "mtp" { "mtp-" } else { kind }));
     let have = s.models(true)?.into_iter().find(|m| same_model(&m.id, &id) && m.status.value != "incomplete" && m.status.value != "downloading");
-    let complete = have.as_ref().is_some_and(|m| sidecars.iter().all(|k| m.sidecars.iter().any(|x| x == k) || !offered(k)));
+    let complete = have.as_ref().is_some_and(|m| sidecars.iter().all(|k| m.sidecars.iter().any(|x| x == k)));
     if complete {
         println!("{id} is already downloaded; looking up its settings again.");
     } else {
-        let extras: Vec<&str> = sidecars.iter().filter(|k| offered(k)).map(|k| if *k == "mtp" { "MTP head" } else { "vision projector" }).collect();
-        readable(paths, &repo, &quant, &names, token.as_deref())?;
+        let extras: Vec<&str> = sidecars.iter().map(|k| if *k == "mtp" { "MTP head" } else { "vision projector" }).collect();
+        readable(paths, &repo, &quant, &names, token)?;
         println!("Downloading {id}{}...", if extras.is_empty() { String::new() } else { format!(" with its {}", extras.join(" and ")) });
         s.download(&id, &sidecars)?;
     }
     let got = s.models(true)?.into_iter().find(|m| same_model(&m.id, &id));
     let Some(m) = got else { bail!("the download finished, but the server doesn't list {id}") };
+    let table_path = match table {
+        Some(t) => Some(tables::fetch(paths, &repo, t, token)?),
+        None => None,
+    };
 
     println!("Looking up recommended settings...");
-    let mut rec = presets::recommend(&repo, token.as_deref());
-    if mtp {
+    let mut rec = presets::recommend(&repo, token);
+    if chosen.mtp == Some(true) {
         let sidecar = m.sidecars.iter().any(|x| x == "mtp");
         let built_in = model_file(paths, &m.id).map(|f| presets::mtp_layers(&f)).unwrap_or(0);
         presets::use_mtp(&mut rec, sidecar, built_in);
     }
+    rec.chosen = chosen;
+    presets::use_choices(&mut rec, table_path.as_deref(), bundled.is_some());
     let mut records = Records::load(paths)?;
     records.models.insert(m.id.clone(), rec);
     records.save(paths)?;
     presets::write(paths, cfg, &records)?;
     s.models(true)?;
-    // Files this download replaced (the repository was updated since the last pull) go.
+    // Files this download replaced (the repository was updated since the last pull) go, and tables no model uses.
     for (repo, bytes) in cache::prune(paths) {
         println!("Removed {:.1} GB of {repo} that this download replaced.", bytes as f64 / 1e9);
+    }
+    let freed = tables::prune(paths, cfg);
+    if freed > 0 {
+        println!("Removed {:.1} GB of n-gram tables no model uses any more.", freed as f64 / 1e9);
     }
     let with: Vec<&str> = [("mmproj", "vision"), ("mtp", "an MTP head")].iter().filter(|(k, _)| m.sidecars.iter().any(|x| x == k)).map(|(_, n)| *n).collect();
     println!("{} is ready{}.", m.id, if with.is_empty() { String::new() } else { format!(", with {}", with.join(" and ")) });
@@ -478,17 +617,6 @@ fn same_model(listed: &str, pulled: &str) -> bool {
     r1.eq_ignore_ascii_case(r2) && (q1 == q2 || q2.trim_start_matches("ud-") == q1)
 }
 
-/// Every file name in a repository (empty when it can't be listed).
-fn files_all(repo: &str, token: Option<&str>) -> Vec<String> {
-    let Ok(client) = util::http() else { return vec![] };
-    let mut req = client.get(format!("https://huggingface.co/api/models/{repo}/tree/main?recursive=true"));
-    if let Some(t) = token {
-        req = req.bearer_auth(t);
-    }
-    req.send().ok().and_then(|r| r.json::<Vec<serde_json::Value>>().ok()).unwrap_or_default().iter().filter_map(|f| f["path"].as_str().map(str::to_string)).collect()
-}
-
-/// The GGUF files of a repository with their sizes, vision projectors left out.
 /// A file's quantization as llama.cpp reads it: the last "-" or "." separated word before .gguf (and a split's number).
 fn file_tag(path: &str) -> Option<String> {
     let name = path.rsplit('/').next().unwrap_or(path);
@@ -513,20 +641,7 @@ fn file_for(names: &[String], quant: &str) -> Option<String> {
 /// The first tensor in a Hugging Face file whose weight format the engine can't read, read from the file's header
 /// (its first megabytes) without downloading the file.
 fn unreadable_tensor(repo: &str, file: &str, types: u32, token: Option<&str>) -> Result<Option<(String, u32)>> {
-    let url = format!("https://huggingface.co/{repo}/resolve/main/{file}");
-    let mut last = None;
-    for mb in [8u64, 64] {
-        let mut req = util::http()?.get(&url).header("Range", format!("bytes=0-{}", mb * 1024 * 1024 - 1));
-        if let Some(t) = token {
-            req = req.bearer_auth(t);
-        }
-        let head = req.send()?.error_for_status()?.bytes()?;
-        match gguf::tensor_types(&mut &head[..]) {
-            Ok(list) => return Ok(list.into_iter().find(|(_, t)| *t >= types)),
-            Err(e) => last = Some(e),
-        }
-    }
-    Err(last.unwrap_or_else(|| anyhow::anyhow!("no header")))
+    Ok(hf::head(repo, file, token, |r| gguf::tensor_types(r))?.into_iter().find(|(_, t)| *t >= types))
 }
 
 /// Stop before downloading a file whose weights this llama.cpp build can't read, naming the files here it can.
@@ -546,26 +661,6 @@ fn readable(paths: &Paths, repo: &str, quant: &str, names: &[String], token: Opt
         types - 1,
         if can.is_empty() { "None of this repository's files can be read by it; its model card says which llama.cpp it needs.".to_string() } else { format!("Files here it can read: {}.", can.join(", ")) }
     )
-}
-
-fn hf_ggufs(repo: &str, token: Option<&str>) -> Result<Vec<(String, u64)>> {
-    let mut req = util::http()?.get(format!("https://huggingface.co/api/models/{repo}/tree/main?recursive=true"));
-    if let Some(t) = token {
-        req = req.bearer_auth(t);
-    }
-    let r = req.send()?;
-    match r.status().as_u16() {
-        401 | 403 => bail!("{repo} needs access: accept its terms on Hugging Face and set hf_token in config.toml"),
-        404 => bail!("there is no Hugging Face repository {repo}"),
-        _ => {}
-    }
-    let tree: Vec<serde_json::Value> = r.error_for_status()?.json()?;
-    Ok(tree
-        .iter()
-        .filter(|f| f["type"] == "file")
-        .filter_map(|f| Some((f["path"].as_str()?.to_string(), f["size"].as_u64().unwrap_or(0))))
-        .filter(|(p, _)| p.ends_with(".gguf") && !p.rsplit('/').next().unwrap_or(p).to_lowercase().starts_with("mmproj"))
-        .collect())
 }
 
 /// The quantization names in a repository's file names, with their total sizes (parts of a split file together).
@@ -598,6 +693,7 @@ fn remove(paths: &Paths, cfg: &Config, name: &str) -> Result<()> {
     s.models(true)?;
     s.delete(&id)?;
     s.models(true)?;
+    tables::prune(paths, cfg);
     println!("Deleted {id}.");
     Ok(())
 }

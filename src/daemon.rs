@@ -108,6 +108,10 @@ fn supervise(paths: &Paths, cfg: &Config) -> Result<()> {
         Ok(_) => {}
         Err(e) => log(&format!("couldn't forget models that are gone: {e:#}")),
     }
+    let freed = crate::tables::prune(paths, cfg);
+    if freed > 0 {
+        log(&format!("removed {:.1} GB of n-gram tables no model uses any more", freed as f64 / 1e9));
+    }
     presets::write(paths, cfg, &Records::load(paths)?)?;
     // Apps choosing the window a model runs with; without it, models still run with their presets.
     if let Err(e) = crate::control::serve(paths.clone(), cfg.clone()) {

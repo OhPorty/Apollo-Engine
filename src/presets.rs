@@ -23,6 +23,48 @@ pub struct Record {
     /// Where each group of settings came from, for `apollo show`.
     pub sources: Vec<String>,
     pub settings: BTreeMap<String, toml::Value>,
+    /// The person's answers when the model was pulled, offered again as the defaults when it is pulled again.
+    #[serde(default)]
+    pub chosen: Choices,
+}
+
+#[derive(Serialize, Deserialize, Clone, Default, Debug, PartialEq)]
+pub struct Choices {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vision: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mtp: Option<bool>,
+    /// The n-gram table's precision (Q8_0, say), or "bundled" for the one built into the model's files.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub table: Option<String>,
+    /// The KV cache's type, for both K and V (f16, q8_0, q4_0...).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kv: Option<String>,
+}
+
+/// The KV cache types offered when a model is pulled, with what each costs and gives.
+pub const KV_CHOICES: [(&str, &str); 3] =
+    [("f16", "full precision, llama.cpp's default"), ("q8_0", "half the memory of f16, nearly the same output"), ("q4_0", "a quarter of the memory of f16, noticeably less accurate")];
+
+/// Every KV cache type llama-server takes (--cache-type-k), for --kv.
+pub const KV_TYPES: [&str; 10] = ["f32", "f16", "bf16", "f8_e4m3", "q8_0", "q4_0", "q4_1", "iq4_nl", "q5_0", "q5_1"];
+
+/// The person's answers as llama-server settings, with where each came from.
+pub fn use_choices(rec: &mut Record, table_path: Option<&std::path::Path>, has_table: bool) {
+    if let Some(kv) = &rec.chosen.kv {
+        rec.settings.insert("cache-type-k".into(), toml::Value::String(kv.clone()));
+        rec.settings.insert("cache-type-v".into(), toml::Value::String(kv.clone()));
+        rec.sources.push(format!("cache-type-k, cache-type-v: {kv}, chosen when pulled"));
+    }
+    if let Some(p) = table_path {
+        rec.settings.insert("ple".into(), toml::Value::String(p.display().to_string()));
+        rec.sources.push(format!("ple: the {} n-gram table, chosen when pulled (in place of the one built in)", rec.chosen.table.as_deref().unwrap_or("chosen")));
+    }
+    if has_table || table_path.is_some() {
+        // Rows are read from the SSD as the model needs them, however small the table (auto does so only above 4 GiB).
+        rec.settings.insert("lazy-mode".into(), toml::Value::String("on".into()));
+        rec.sources.push("lazy-mode: the model has an n-gram table, read from the SSD as needed rather than kept in memory".into());
+    }
 }
 
 impl Records {
@@ -319,6 +361,29 @@ mod tests {
         let out = without_section(text, "a/b:Q4_K_M");
         assert_eq!(out, "# Apollo settings\nport = 11435\n\n# my notes on the big one\n[models.\"c/d:Q8_0\"]\ntemperature = 0.5 # mine\n");
         assert_eq!(without_section(text, "x/y:Q4_0"), text);
+    }
+
+    #[test]
+    fn the_answers_at_pull_become_settings_and_are_kept_for_the_next_pull() {
+        let mut rec = Record { chosen: Choices { kv: Some("q8_0".into()), table: Some("Q8_0".into()), ..Default::default() }, ..Default::default() };
+        use_choices(&mut rec, Some(std::path::Path::new("/t/engram-Q8_0.gguf_file")), true);
+        assert_eq!(rec.settings["cache-type-k"], toml::Value::String("q8_0".into()));
+        assert_eq!(rec.settings["cache-type-v"], toml::Value::String("q8_0".into()));
+        assert_eq!(rec.settings["ple"], toml::Value::String("/t/engram-Q8_0.gguf_file".into()));
+        assert_eq!(rec.settings["lazy-mode"], toml::Value::String("on".into()));
+        let records = Records { models: [("a/b:Q4_K_M".to_string(), rec)].into() };
+        let back: Records = toml::from_str(&toml::to_string_pretty(&records).unwrap()).unwrap();
+        assert_eq!(back.models["a/b:Q4_K_M"].chosen.kv.as_deref(), Some("q8_0"));
+        // A record from before there were answers reads as none given.
+        let old: Records = toml::from_str("[models.\"a/b:Q4\"]\nsources = []\n[models.\"a/b:Q4\".settings]\n").unwrap();
+        assert_eq!(old.models["a/b:Q4"].chosen, Choices::default());
+        // A table built in, with nothing chosen, is still read from the SSD; no table, no setting.
+        let mut built_in = Record::default();
+        use_choices(&mut built_in, None, true);
+        assert_eq!(built_in.settings.get("lazy-mode"), Some(&toml::Value::String("on".into())));
+        let mut none = Record::default();
+        use_choices(&mut none, None, false);
+        assert!(none.settings.is_empty());
     }
 
     #[test]

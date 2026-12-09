@@ -10,6 +10,8 @@ pub struct Paths {
     pub engines: PathBuf,
     /// Downloaded models, in llama.cpp's own cache layout (LLAMA_CACHE).
     pub cache: PathBuf,
+    /// N-gram tables chosen instead of the ones built into models (see tables.rs), a folder per repository.
+    pub tables: PathBuf,
     pub logs: PathBuf,
     /// Settings: written by `apollo` with defaults on first use, then the person's to edit.
     pub config: PathBuf,
@@ -35,6 +37,7 @@ impl Paths {
         let p = Paths {
             engines: root.join("engines"),
             cache: root.join("models"),
+            tables: root.join("tables"),
             logs: root.join("logs"),
             config: root.join("config.toml"),
             models: root.join("models.toml"),
