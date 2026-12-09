@@ -52,3 +52,13 @@ pub fn head<T>(repo: &str, file: &str, token: Option<&str>, parse: impl Fn(&mut 
     }
     Err(last.unwrap_or_else(|| anyhow::anyhow!("no header")))
 }
+
+/// The commit the repository's main branch is at: the snapshot folder llama.cpp's cache keeps its files in.
+pub fn revision(repo: &str, token: Option<&str>) -> Result<String> {
+    let mut req = crate::util::http()?.get(format!("https://huggingface.co/api/models/{repo}/revision/main"));
+    if let Some(t) = token {
+        req = req.bearer_auth(t);
+    }
+    let info: serde_json::Value = req.send()?.error_for_status()?.json()?;
+    info["sha"].as_str().map(str::to_string).ok_or_else(|| anyhow::anyhow!("Hugging Face didn't say which commit {repo} is at"))
+}

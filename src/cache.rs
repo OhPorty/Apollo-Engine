@@ -74,6 +74,41 @@ pub fn downloaded(paths: &Paths, id: &str) -> bool {
     model_file(paths, id).is_some()
 }
 
+/// Delete a downloaded model's files (owner/repo:QUANT) without llama-server, which won't delete a model it has once
+/// listed by its settings, even after they are gone: its links in every snapshot, its vision projector and other
+/// sidecars too when no other quantization of the repository is left, then the files nothing links. Returns the bytes
+/// freed.
+pub fn remove_model(paths: &Paths, id: &str) -> u64 {
+    let Some((repo, quant)) = id.split_once(':') else { return 0 };
+    let quant = quant.to_lowercase();
+    let snaps = snapshots(paths, repo);
+    let model_file = |p: &Path| {
+        let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        name.to_lowercase().ends_with(".gguf") && !is_sidecar(&name)
+    };
+    for f in snapshot_files(&snaps) {
+        let name = f.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+        if model_file(&f) && name.contains(&quant) {
+            let _ = std::fs::remove_file(&f);
+        }
+    }
+    if !snapshot_files(&snaps).iter().any(|f| model_file(f)) {
+        for f in snapshot_files(&snaps) {
+            let _ = std::fs::remove_file(&f);
+        }
+    }
+    for snap in std::fs::read_dir(&snaps).into_iter().flatten().flatten() {
+        remove_empty_dirs(&snap.path());
+    }
+    let repo_dir = snaps.parent().expect("in a repository").to_path_buf();
+    let freed = prune_repo(&repo_dir);
+    // Nothing of the repository left: its folder goes too (refs, and downloads that never finished).
+    if std::fs::read_dir(&snaps).map(|mut d| d.next().is_none()).unwrap_or(true) {
+        let _ = std::fs::remove_dir_all(&repo_dir);
+    }
+    freed
+}
+
 /// Clear what updates on Hugging Face left behind. A repository updated there gets a new snapshot when it is pulled
 /// again, and the older snapshot keeps linking the files it replaced: a second copy of a 20 GB model, unused. For each
 /// file path, the newest snapshot's link is kept (the one `refs/main` names first, then the most recent) and older
@@ -176,6 +211,35 @@ fn remove_empty_dirs(dir: &Path) {
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn a_models_own_files_go_and_the_repositorys_go_with_the_last_one() {
+        let cache = std::env::temp_dir().join(format!("apollo-remove-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cache);
+        let repo = cache.join("models--o--m-GGUF");
+        let blobs = repo.join("blobs");
+        std::fs::create_dir_all(&blobs).unwrap();
+        for (name, size) in [("q4a", 4), ("q4b", 3), ("q8", 5), ("mm", 2)] {
+            std::fs::write(blobs.join(name), vec![0u8; size]).unwrap();
+        }
+        let link = |rel: &str, blob: &str| {
+            let p = repo.join("snapshots/aaa").join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            symlink(blobs.join(blob), &p).unwrap();
+        };
+        link("UD-Q4_K_M/m-UD-Q4_K_M-00001-of-00002.gguf", "q4a");
+        link("UD-Q4_K_M/m-UD-Q4_K_M-00002-of-00002.gguf", "q4b");
+        link("m-Q8_0.gguf", "q8");
+        link("mmproj-BF16.gguf", "mm");
+        let mut paths = Paths::new().unwrap();
+        paths.cache = cache.clone();
+        assert_eq!(remove_model(&paths, "o/m-GGUF:Q4_K_M"), 7);
+        assert!(repo.join("snapshots/aaa/m-Q8_0.gguf").exists() && repo.join("snapshots/aaa/mmproj-BF16.gguf").exists(), "another quantization and the shared projector stay");
+        assert!(!repo.join("snapshots/aaa/UD-Q4_K_M").exists());
+        assert_eq!(remove_model(&paths, "o/m-GGUF:Q8_0"), 7, "the last quantization takes the projector with it");
+        assert!(!repo.exists());
+        std::fs::remove_dir_all(&cache).unwrap();
+    }
 
     #[test]
     fn prune_drops_replaced_copies_and_keeps_the_rest() {

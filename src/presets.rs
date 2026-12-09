@@ -49,8 +49,9 @@ pub const KV_CHOICES: [(&str, &str); 3] =
 /// Every KV cache type llama-server takes (--cache-type-k), for --kv.
 pub const KV_TYPES: [&str; 10] = ["f32", "f16", "bf16", "f8_e4m3", "q8_0", "q4_0", "q4_1", "iq4_nl", "q5_0", "q5_1"];
 
-/// The person's answers as llama-server settings, with where each came from.
-pub fn use_choices(rec: &mut Record, table_path: Option<&std::path::Path>, has_table: bool) {
+/// The person's answers as llama-server settings, with where each came from. `table_path`: a table given with --ple;
+/// `in_place`: the table chosen took the place of the model's own part in the cache.
+pub fn use_choices(rec: &mut Record, table_path: Option<&std::path::Path>, has_table: bool, in_place: bool) {
     if let Some(kv) = &rec.chosen.kv {
         rec.settings.insert("cache-type-k".into(), toml::Value::String(kv.clone()));
         rec.settings.insert("cache-type-v".into(), toml::Value::String(kv.clone()));
@@ -59,6 +60,14 @@ pub fn use_choices(rec: &mut Record, table_path: Option<&std::path::Path>, has_t
     if let Some(p) = table_path {
         rec.settings.insert("ple".into(), toml::Value::String(p.display().to_string()));
         rec.sources.push(format!("ple: the {} n-gram table, chosen when pulled (in place of the one built in)", rec.chosen.table.as_deref().unwrap_or("chosen")));
+    }
+    if in_place {
+        let table = rec.chosen.table.as_deref().unwrap_or("chosen");
+        rec.sources.push(format!("the {table} n-gram table, chosen when pulled, is the model's own part in place of the one it came with (never downloaded)"));
+        // Loading a model by its repository downloads what is missing or updated there: the table it came with would
+        // come back. Its files are fetched by `apollo pull` alone.
+        rec.settings.insert("offline".into(), toml::Value::Boolean(true));
+        rec.sources.push("offline: loading never downloads, so the table it came with doesn't come back; apollo pull fetches its files".into());
     }
     if has_table || table_path.is_some() {
         // Rows are read from the SSD as the model needs them, however small the table (auto does so only above 4 GiB).
@@ -366,7 +375,7 @@ mod tests {
     #[test]
     fn the_answers_at_pull_become_settings_and_are_kept_for_the_next_pull() {
         let mut rec = Record { chosen: Choices { kv: Some("q8_0".into()), table: Some("Q8_0".into()), ..Default::default() }, ..Default::default() };
-        use_choices(&mut rec, Some(std::path::Path::new("/t/engram-Q8_0.gguf_file")), true);
+        use_choices(&mut rec, Some(std::path::Path::new("/t/engram-Q8_0.gguf_file")), true, false);
         assert_eq!(rec.settings["cache-type-k"], toml::Value::String("q8_0".into()));
         assert_eq!(rec.settings["cache-type-v"], toml::Value::String("q8_0".into()));
         assert_eq!(rec.settings["ple"], toml::Value::String("/t/engram-Q8_0.gguf_file".into()));
@@ -379,11 +388,17 @@ mod tests {
         assert_eq!(old.models["a/b:Q4"].chosen, Choices::default());
         // A table built in, with nothing chosen, is still read from the SSD; no table, no setting.
         let mut built_in = Record::default();
-        use_choices(&mut built_in, None, true);
+        use_choices(&mut built_in, None, true, false);
         assert_eq!(built_in.settings.get("lazy-mode"), Some(&toml::Value::String("on".into())));
         let mut none = Record::default();
-        use_choices(&mut none, None, false);
+        use_choices(&mut none, None, false, false);
         assert!(none.settings.is_empty());
+        // A table in place of the model's own part: no --ple, read from the SSD, and loads stay off the network.
+        let mut in_place = Record { chosen: Choices { table: Some("Q8_0".into()), ..Default::default() }, ..Default::default() };
+        use_choices(&mut in_place, None, true, true);
+        assert!(!in_place.settings.contains_key("ple"));
+        assert_eq!(in_place.settings["offline"], toml::Value::Boolean(true));
+        assert_eq!(in_place.settings["lazy-mode"], toml::Value::String("on".into()));
     }
 
     #[test]

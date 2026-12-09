@@ -92,9 +92,12 @@ Then point any OpenAI-compatible client at `http://127.0.0.1:11435/v1`, with the
 - the quantization, when none is named (sizes shown);
 - whether to download the vision projector, and whether to use multi-token prediction, when the model has them;
 - which n-gram table, for a model with one (Qwen4's "engram") whose repository also offers it at other precisions:
-  the one built in, or another, downloaded to `tables/` and given to llama-server with `--ple`. Every n-gram table
-  is read from the SSD as the model needs it (`lazy-mode = on`), never held in RAM or VRAM, so a more precise
-  table costs disk space, not memory;
+  the one the model comes with, or another. When the model keeps its table in a part of its own (Qwen4's part 2 of
+  2), the one chosen is put in that part's place before the model downloads, renumbered as that part, so the one
+  it came with is never downloaded; such a model gets `offline = true`, so a load doesn't fetch it after all (only
+  `apollo pull` downloads its files). Otherwise the one chosen goes to `tables/` and is given with `--ple`. Every
+  n-gram table is read from the SSD as the model needs it (`lazy-mode = on`), never held in RAM or VRAM, so a more
+  precise table costs disk space, not memory;
 - the KV cache's precision: f16 (llama.cpp's default), q8_0 (half the memory) or q4_0 (a quarter).
 
 The answers are kept in `models.toml` and shown by `apollo show`. Flags answer ahead: `--no-vision`, `--no-mtp`,
@@ -114,7 +117,7 @@ Everything lives in `~/.apollo` (or `$APOLLO_HOME`):
 | `models.toml` | the recommended settings Apollo found for each model, with their sources |
 | `presets.ini` | generated from the two for llama-server |
 | `engines/` | installed llama.cpp builds; `current` points at the one in use |
-| `tables/` | n-gram tables chosen in place of the ones built into models; one no model uses any more is removed |
+| `tables/` | n-gram tables given with `--ple` (for a model whose table isn't a part of its own); one no model uses any more is removed |
 | `models/` | downloaded models, in llama.cpp's own cache layout; files a newer download of the same model replaced are removed after each pull and when the server starts |
 | `logs/apollo.log` | the server's log |
 

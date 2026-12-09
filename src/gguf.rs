@@ -70,6 +70,24 @@ pub fn metadata_prefix(r: &mut impl Read) -> BTreeMap<String, Value> {
     out
 }
 
+/// Renumber a part of a split model in place: its split.no (counted from 0) and split.count, the UINT16 keys at the
+/// start of its header. The rest of the file stays as it was.
+pub fn set_split(path: &Path, no: u16, count: u16) -> Result<()> {
+    use std::io::{Seek, SeekFrom, Write};
+    let mut f = std::fs::OpenOptions::new().read(true).write(true).open(path)?;
+    let mut head = Vec::new();
+    (&mut f).take(16 << 20).read_to_end(&mut head)?;
+    for (key, v) in [("split.no", no), ("split.count", count)] {
+        let mut pattern = (key.len() as u64).to_le_bytes().to_vec();
+        pattern.extend(key.as_bytes());
+        pattern.extend(2u32.to_le_bytes()); // GGUF_TYPE_UINT16
+        let Some(at) = head.windows(pattern.len()).position(|w| w == pattern) else { bail!("{} has no {key} to renumber", path.display()) };
+        f.seek(SeekFrom::Start((at + pattern.len()) as u64))?;
+        f.write_all(&v.to_le_bytes())?;
+    }
+    Ok(())
+}
+
 /// A ggml type number as llama.cpp names it (the common ones; others by number).
 pub fn type_name(kind: u32) -> String {
     let name = match kind {
@@ -178,6 +196,31 @@ fn string(r: &mut impl Read) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_split_part_is_renumbered_in_place() {
+        // A header with split.no = 0, split.count = 1 (UINT16) and split.tensors.count, then some data.
+        let mut file = b"GGUF".to_vec();
+        file.extend(3u32.to_le_bytes());
+        file.extend(1u64.to_le_bytes());
+        file.extend(3u64.to_le_bytes());
+        for (k, t, v) in [("split.no", 2u32, 0u64), ("split.count", 2, 1), ("split.tensors.count", 5, 882)] {
+            file.extend((k.len() as u64).to_le_bytes());
+            file.extend(k.as_bytes());
+            file.extend(t.to_le_bytes());
+            file.extend(if t == 2 { (v as u16).to_le_bytes().to_vec() } else { (v as u32).to_le_bytes().to_vec() });
+        }
+        file.extend([7u8; 64]);
+        let path = std::env::temp_dir().join(format!("apollo-split-{}.gguf", std::process::id()));
+        std::fs::write(&path, &file).unwrap();
+        set_split(&path, 1, 2).unwrap();
+        let m = metadata(&path).unwrap();
+        assert_eq!(m["split.no"], Value::Int(1));
+        assert_eq!(m["split.count"], Value::Int(2));
+        assert_eq!(m["split.tensors.count"], Value::Int(882));
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), file.len() as u64);
+        std::fs::remove_file(&path).unwrap();
+    }
+
     use super::*;
     use std::io::Write;
 

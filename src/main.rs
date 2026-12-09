@@ -491,12 +491,12 @@ fn pull(paths: &Paths, cfg: &Config, spec: &str, given: Given, asking: bool) -> 
     // The n-gram table: the one built in, or one the repository offers at another precision.
     let bundled = first.as_deref().and_then(|f| tables::bundled(&repo, f, token));
     let tables_offered = tables::offered(&repo, &tree, token);
-    let alternatives: Vec<&tables::Table> = tables_offered.iter().filter(|t| Some(&t.kind) != bundled.as_ref()).collect();
+    let alternatives: Vec<&tables::Table> = tables_offered.iter().filter(|t| Some(&t.kind) != bundled.as_ref().map(|b| &b.kind)).collect();
     let mut table = None;
     if !alternatives.is_empty() {
         let mut options: Vec<(String, String)> = vec![];
         if let Some(b) = &bundled {
-            options.push(("bundled".into(), format!("{b}, the one built into the model's files (nothing more to download)")));
+            options.push(("bundled".into(), format!("{}, the one the model comes with", b.kind)));
         }
         for t in &alternatives {
             let quality = match t.kind.as_str() {
@@ -539,6 +539,22 @@ fn pull(paths: &Paths, cfg: &Config, spec: &str, given: Given, asking: bool) -> 
         println!();
     }
 
+    // A table chosen in place of the model's own part goes in that part's place first, so the server, finding it
+    // there, never downloads the one the model came with (see tables.rs).
+    let part = bundled.as_ref().and_then(|b| b.part.as_ref());
+    let mut in_place = false;
+    if let Some(part) = part {
+        let rev = hf::revision(&repo, token)?;
+        let file = |path: &str| tree.iter().find(|f| f.path == path).ok_or_else(|| anyhow::anyhow!("{repo} no longer has {path}"));
+        if let Some(t) = table {
+            tables::place(paths, &repo, &rev, file(&t.file)?, part, token)?;
+            in_place = true;
+        } else if tables::replaced(paths, &repo, &rev, part) {
+            // Back to the table the model came with.
+            tables::place(paths, &repo, &rev, file(&part.file)?, part, token)?;
+        }
+    }
+
     let s = connect(paths, cfg)?;
     // The sidecars wanted, and which of them the repository has (llama.cpp's names: mmproj*, mtp-*).
     let mut sidecars: Vec<&str> = vec![];
@@ -567,8 +583,8 @@ fn pull(paths: &Paths, cfg: &Config, spec: &str, given: Given, asking: bool) -> 
     let got = s.models(true)?.into_iter().find(|m| same_model(&m.id, &id));
     let Some(m) = got else { bail!("the download finished, but the server doesn't list {id}") };
     let table_path = match table {
-        Some(t) => Some(tables::fetch(paths, &repo, t, token)?),
-        None => None,
+        Some(t) if !in_place => Some(tables::fetch(paths, &repo, t, token)?),
+        _ => None,
     };
 
     println!("Looking up recommended settings...");
@@ -579,7 +595,7 @@ fn pull(paths: &Paths, cfg: &Config, spec: &str, given: Given, asking: bool) -> 
         presets::use_mtp(&mut rec, sidecar, built_in);
     }
     rec.chosen = chosen;
-    presets::use_choices(&mut rec, table_path.as_deref(), bundled.is_some());
+    presets::use_choices(&mut rec, table_path.as_deref(), bundled.is_some(), in_place);
     let mut records = Records::load(paths)?;
     records.models.insert(m.id.clone(), rec);
     records.save(paths)?;
@@ -698,7 +714,14 @@ fn remove(paths: &Paths, cfg: &Config, name: &str) -> Result<()> {
     presets::forget(paths, std::slice::from_ref(&id))?;
     presets::write(paths, cfg, &Records::load(paths)?)?;
     s.models(true)?;
-    s.delete(&id)?;
+    if let Err(e) = s.delete(&id) {
+        // llama-server keeps a model it once listed by its settings as such, and won't delete one of those: its files
+        // go without it, and it drops the model once it finds them gone.
+        if !format!("{e:#}").contains("not removable") {
+            return Err(e);
+        }
+        cache::remove_model(paths, &id);
+    }
     s.models(true)?;
     tables::prune(paths, cfg);
     println!("Deleted {id}.");
