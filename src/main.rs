@@ -541,10 +541,10 @@ fn pull(paths: &Paths, cfg: &Config, spec: &str, given: Given, asking: bool) -> 
 
     // A table chosen in place of the model's own part goes in that part's place first, so the server, finding it
     // there, never downloads the one the model came with (see tables.rs).
+    let rev = hf::revision(&repo, token)?;
     let part = bundled.as_ref().and_then(|b| b.part.as_ref());
     let mut in_place = false;
     if let Some(part) = part {
-        let rev = hf::revision(&repo, token)?;
         let file = |path: &str| tree.iter().find(|f| f.path == path).ok_or_else(|| anyhow::anyhow!("{repo} no longer has {path}"));
         if let Some(t) = table {
             tables::place(paths, &repo, &rev, file(&t.file)?, part, token)?;
@@ -568,7 +568,20 @@ fn pull(paths: &Paths, cfg: &Config, spec: &str, given: Given, asking: bool) -> 
     let have = s.models(true)?.into_iter().find(|m| same_model(&m.id, &id) && m.status.value != "incomplete" && m.status.value != "downloading");
     let sidecar_name = |k: &&str| if *k == "mtp" { "MTP head" } else { "vision projector" };
     if let Some(m) = &have {
-        println!("{id} is already downloaded; looking up its settings again.");
+        // llama-server downloads nothing for a model it has: what changed on Hugging Face since is fetched here.
+        let fetch = |f: &hf::File, dest: &std::path::Path| {
+            println!("Downloading {} ({})...", f.path.rsplit('/').next().unwrap_or(&f.path), util::human_bytes(f.size));
+            util::download(&hf::url(&repo, &f.path), dest, Some(f.size), f.sha256.as_deref(), token)
+        };
+        let done = cache::update(paths, &m.id, &rev, &tree, &fetch)?;
+        if done.changed.is_empty() {
+            println!("{id} is downloaded and up to date; looking up its settings again.");
+        } else {
+            println!("Updated {id} to the repository's latest ({} file{} changed).", done.changed.len(), if done.changed.len() == 1 { "" } else { "s" });
+        }
+        if !done.gone.is_empty() {
+            println!("The repository no longer has {}; the copies here are kept.", done.gone.join(", "));
+        }
         // llama-server adds nothing to a model it has: a sidecar asked for now comes only with a fresh download.
         let missing: Vec<&str> = sidecars.iter().filter(|k| !m.sidecars.iter().any(|x| x == *k)).map(sidecar_name).collect();
         if !missing.is_empty() {

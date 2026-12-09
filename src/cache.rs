@@ -1,6 +1,7 @@
 // What's downloaded: the model files in Apollo's cache (llama.cpp's own layout, models--owner--repo/snapshots/...).
 
 use crate::paths::Paths;
+use anyhow::Result;
 use std::path::{Path, PathBuf};
 
 /// Every file in a model's snapshots, subfolders included (some repositories keep each quantization's split files in a
@@ -107,6 +108,77 @@ pub fn remove_model(paths: &Paths, id: &str) -> u64 {
         let _ = std::fs::remove_dir_all(&repo_dir);
     }
     freed
+}
+
+/// Link a file of the snapshot `rev` (its path in the repository) to a blob, as llama.cpp's cache does, replacing what
+/// was linked there.
+pub fn link_blob(repo_dir: &Path, rev: &str, file: &str, blob_name: &str) -> Result<()> {
+    let link = repo_dir.join("snapshots").join(rev).join(file);
+    std::fs::create_dir_all(link.parent().expect("in a snapshot"))?;
+    let _ = std::fs::remove_file(&link);
+    let up = "../".repeat(2 + file.matches('/').count());
+    std::os::unix::fs::symlink(format!("{up}blobs/{blob_name}"), &link)?;
+    Ok(())
+}
+
+/// What `update` did.
+#[derive(Default, Debug)]
+pub struct Updated {
+    /// Files that changed and were downloaded.
+    pub changed: Vec<String>,
+    /// Files the repository no longer has: the ones on disk are kept.
+    pub gone: Vec<String>,
+}
+
+/// Bring a downloaded model (owner/repo:QUANT) up to the repository's commit `rev`, which llama-server won't do for a
+/// model it has: its files and sidecars in the snapshot on disk are linked into a snapshot for `rev`, those unchanged
+/// to the same file, those changed downloaded by `fetch` (to the path given); then `rev` becomes the one in use.
+/// A table put in place of the model's own part is left to tables::place. Nothing happens when `rev` is the one on
+/// disk. The files replaced go with the next cache::prune.
+pub fn update(paths: &Paths, id: &str, rev: &str, tree: &[crate::hf::File], fetch: &dyn Fn(&crate::hf::File, &Path) -> Result<()>) -> Result<Updated> {
+    let mut done = Updated::default();
+    let Some((repo, quant)) = id.split_once(':') else { return Ok(done) };
+    let quant = quant.to_lowercase();
+    let snaps = snapshots(paths, repo);
+    let repo_dir = snaps.parent().expect("in a repository").to_path_buf();
+    let named = std::fs::read_to_string(repo_dir.join("refs/main")).ok().map(|s| s.trim().to_string()).filter(|s| snaps.join(s).is_dir());
+    let newest = || {
+        std::fs::read_dir(&snaps).into_iter().flatten().flatten().filter(|e| e.path().is_dir()).max_by_key(|e| e.metadata().and_then(|m| m.modified()).ok()).map(|e| e.file_name().to_string_lossy().into_owned())
+    };
+    let Some(current) = named.or_else(newest) else { return Ok(done) };
+    if current == rev {
+        return Ok(done);
+    }
+    let old = snaps.join(&current);
+    for link in snapshot_files_in(&old) {
+        let rel = link.strip_prefix(&old).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+        let name = link.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let lower = name.to_lowercase();
+        let ours = is_sidecar(&name) || (lower.ends_with(".gguf") && lower.contains(&quant));
+        let target = std::fs::read_link(&link).ok().and_then(|t| t.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_default();
+        if !ours || target.contains(".part-") || std::fs::symlink_metadata(snaps.join(rev).join(&rel)).is_ok() {
+            continue;
+        }
+        match tree.iter().find(|f| f.path == rel) {
+            Some(f) if f.sha256.as_deref() == Some(target.as_str()) => link_blob(&repo_dir, rev, &rel, &target)?,
+            Some(f) => {
+                let blob_name = f.sha256.clone().unwrap_or_else(|| rel.replace('/', "--"));
+                let blob = repo_dir.join("blobs").join(&blob_name);
+                if !std::fs::metadata(&blob).is_ok_and(|m| m.len() == f.size) {
+                    fetch(f, &blob)?;
+                }
+                link_blob(&repo_dir, rev, &rel, &blob_name)?;
+                done.changed.push(rel);
+            }
+            None => {
+                link_blob(&repo_dir, rev, &rel, &target)?;
+                done.gone.push(rel);
+            }
+        }
+    }
+    std::fs::create_dir_all(repo_dir.join("refs"))?;
+    std::fs::write(repo_dir.join("refs/main"), rev)?;
+    Ok(done)
 }
 
 /// Clear what updates on Hugging Face left behind. A repository updated there gets a new snapshot when it is pulled
@@ -238,6 +310,53 @@ mod tests {
         assert!(!repo.join("snapshots/aaa/UD-Q4_K_M").exists());
         assert_eq!(remove_model(&paths, "o/m-GGUF:Q8_0"), 7, "the last quantization takes the projector with it");
         assert!(!repo.exists());
+        std::fs::remove_dir_all(&cache).unwrap();
+    }
+
+    #[test]
+    fn an_update_downloads_only_what_changed_and_keeps_the_table_put_in_place() {
+        let cache = std::env::temp_dir().join(format!("apollo-update-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cache);
+        let repo = cache.join("models--o--m-GGUF");
+        let blobs = repo.join("blobs");
+        std::fs::create_dir_all(&blobs).unwrap();
+        for (name, size) in [("aaa1", 4), ("mm1", 2), ("t8.part-2-of-2", 6), ("q8x", 3)] {
+            std::fs::write(blobs.join(name), vec![0u8; size]).unwrap();
+        }
+        let link = |rel: &str, blob: &str| {
+            let p = repo.join("snapshots/old").join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            symlink(blobs.join(blob), &p).unwrap();
+        };
+        link("UD-Q4_K_M/m-UD-Q4_K_M-00001-of-00002.gguf", "aaa1");
+        link("UD-Q4_K_M/m-UD-Q4_K_M-00002-of-00002.gguf", "t8.part-2-of-2");
+        link("mmproj-BF16.gguf", "mm1");
+        link("m-Q8_0.gguf", "q8x");
+        std::fs::create_dir_all(repo.join("refs")).unwrap();
+        std::fs::write(repo.join("refs/main"), "old").unwrap();
+        let file = |path: &str, size: u64, sha: &str| crate::hf::File { path: path.into(), size, sha256: Some(sha.into()) };
+        // Part 1 changed; the projector didn't; the table's own part (bundled upstream) must not be fetched.
+        let tree = vec![
+            file("UD-Q4_K_M/m-UD-Q4_K_M-00001-of-00002.gguf", 5, "aaa2"),
+            file("UD-Q4_K_M/m-UD-Q4_K_M-00002-of-00002.gguf", 9, "iq4"),
+            file("mmproj-BF16.gguf", 2, "mm1"),
+        ];
+        let fetched = std::cell::RefCell::new(vec![]);
+        let fetch = |f: &crate::hf::File, dest: &Path| {
+            fetched.borrow_mut().push(f.path.clone());
+            std::fs::write(dest, vec![1u8; f.size as usize])?;
+            Ok(())
+        };
+        let mut paths = Paths::new().unwrap();
+        paths.cache = cache.clone();
+        let done = update(&paths, "o/m-GGUF:Q4_K_M", "new", &tree, &fetch).unwrap();
+        assert_eq!(*fetched.borrow(), vec!["UD-Q4_K_M/m-UD-Q4_K_M-00001-of-00002.gguf".to_string()]);
+        assert_eq!(done.changed, vec!["UD-Q4_K_M/m-UD-Q4_K_M-00001-of-00002.gguf".to_string()]);
+        assert!(repo.join("snapshots/new/mmproj-BF16.gguf").exists(), "unchanged files are linked, not fetched");
+        assert!(!repo.join("snapshots/new/m-Q8_0.gguf").exists(), "another quantization isn't touched");
+        assert!(!repo.join("snapshots/new/UD-Q4_K_M/m-UD-Q4_K_M-00002-of-00002.gguf").exists(), "the table part is tables::place's");
+        assert_eq!(std::fs::read_to_string(repo.join("refs/main")).unwrap(), "new");
+        assert!(update(&paths, "o/m-GGUF:Q4_K_M", "new", &tree, &fetch).unwrap().changed.is_empty(), "up to date: nothing to do");
         std::fs::remove_dir_all(&cache).unwrap();
     }
 

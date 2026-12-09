@@ -101,12 +101,7 @@ pub fn place(paths: &Paths, repo: &str, rev: &str, source: &hf::File, part: &Par
             gguf::set_split(&blob, part.no - 1, part.count)?;
         }
     }
-    let link = repo_dir.join("snapshots").join(rev).join(&part.file);
-    std::fs::create_dir_all(link.parent().expect("in a snapshot"))?;
-    let _ = std::fs::remove_file(&link);
-    let up = "../".repeat(2 + part.file.matches('/').count());
-    std::os::unix::fs::symlink(format!("{up}blobs/{blob_name}"), &link)?;
-    Ok(())
+    crate::cache::link_blob(&repo_dir, rev, &part.file, &blob_name)
 }
 
 /// Whether the part's place in the snapshot holds a table put there in place of the model's own.

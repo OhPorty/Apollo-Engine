@@ -77,7 +77,7 @@ Then point any OpenAI-compatible client at `http://127.0.0.1:11435/v1`, with the
 | `apollo stop` | stop it and unload every model |
 | `apollo status` | the llama.cpp build in use, the server, loaded models |
 | `apollo key [--new]` | the key apps send once other computers can reach the server (`host` in config.toml); `--new` replaces it (restart the server, then give apps the new one) |
-| `apollo pull owner/repo[:QUANT]` | download a model; it asks first (see below). Again on a downloaded model, it asks again with the last answers as the defaults and refreshes its settings |
+| `apollo pull owner/repo[:QUANT]` | download a model; it asks first (see below). Again on a downloaded model, it updates it: whatever changed on Hugging Face since is downloaded (nothing else), it asks again with the last answers as the defaults, and refreshes its settings |
 | `apollo list` / `apollo ps` | downloaded / loaded models |
 | `apollo top [-n secs]` | loaded models, system RAM and GPU memory, redrawn every second until Ctrl+C (like `watch -n 1 apollo ps`) |
 | `apollo show <model>` | files, settings and their sources |
