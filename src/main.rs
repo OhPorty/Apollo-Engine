@@ -545,15 +545,21 @@ fn pull(paths: &Paths, cfg: &Config, spec: &str, given: Given, asking: bool) -> 
     if chosen.vision == Some(true) {
         sidecars.push("mmproj");
     }
-    if chosen.mtp == Some(true) && offered("mtp") {
+    // An MTP head built into the model file needs no other; only a model without one gets the repository's.
+    if chosen.mtp == Some(true) && offered("mtp") && !built_in_mtp {
         sidecars.push("mtp");
     }
     let have = s.models(true)?.into_iter().find(|m| same_model(&m.id, &id) && m.status.value != "incomplete" && m.status.value != "downloading");
-    let complete = have.as_ref().is_some_and(|m| sidecars.iter().all(|k| m.sidecars.iter().any(|x| x == k)));
-    if complete {
+    let sidecar_name = |k: &&str| if *k == "mtp" { "MTP head" } else { "vision projector" };
+    if let Some(m) = &have {
         println!("{id} is already downloaded; looking up its settings again.");
+        // llama-server adds nothing to a model it has: a sidecar asked for now comes only with a fresh download.
+        let missing: Vec<&str> = sidecars.iter().filter(|k| !m.sidecars.iter().any(|x| x == *k)).map(sidecar_name).collect();
+        if !missing.is_empty() {
+            println!("It was downloaded without its {}; to get that, remove it (apollo rm) and pull it again.", missing.join(" and "));
+        }
     } else {
-        let extras: Vec<&str> = sidecars.iter().map(|k| if *k == "mtp" { "MTP head" } else { "vision projector" }).collect();
+        let extras: Vec<&str> = sidecars.iter().map(sidecar_name).collect();
         readable(paths, &repo, &quant, &names, token)?;
         println!("Downloading {id}{}...", if extras.is_empty() { String::new() } else { format!(" with its {}", extras.join(" and ")) });
         s.download(&id, &sidecars)?;
@@ -626,10 +632,11 @@ fn file_tag(path: &str) -> Option<String> {
     (tag != stem).then(|| tag.to_uppercase())
 }
 
-/// A model file as llama.cpp's downloader counts one (not a vision projector, MTP head or importance matrix).
+/// A model file as llama.cpp's downloader counts one: not an importance matrix, and not a sidecar (a vision projector,
+/// MTP head or DFlash draft: a name with mmproj, mtp- or dflash- anywhere in it).
 fn is_model_file(path: &str) -> bool {
-    let name = path.rsplit('/').next().unwrap_or(path).to_lowercase();
-    name.ends_with(".gguf") && !name.starts_with("mmproj") && !name.starts_with("mtp-") && !name.contains("imatrix")
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name.ends_with(".gguf") && !cache::is_sidecar(name) && !name.contains("imatrix")
 }
 
 /// The file llama-server downloads for `quant`: the first model file with it as a whole word (its first part, if split).
@@ -708,6 +715,9 @@ mod tests {
         assert_eq!(file_for(&names, "Q2_0").as_deref(), Some("Ternary-Bonsai-2-4B-Q2_0.gguf"), "a whole word: not PQ2_0");
         assert_eq!(file_for(&names, "Q8_0").as_deref(), Some("Ternary-Bonsai-2-4B-PQ2_0-MTP-Q8_0.gguf"), "llama.cpp's pick, the vision file left out");
         assert_eq!(file_for(&names, "UD-Q4_K_M").as_deref(), Some("UD-Q4_K_M/Qwen4-UD-Q4_K_M-00001-of-00002.gguf"));
+        // A DFlash draft named for the quantization is a sidecar, not the model (Qwen4's repository has one).
+        let qwen4: Vec<String> = ["MTP/dflash-Qwen4-35B-A3B-Q4_K_M.gguf", "MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf", "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf"].map(String::from).to_vec();
+        assert_eq!(file_for(&qwen4, "Q4_K_M").as_deref(), Some("UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf"));
         assert_eq!(file_tag("Ternary-Bonsai-2-4B-PQ2_0.gguf").as_deref(), Some("PQ2_0"));
         assert_eq!(file_tag("UD-Q4_K_M/Qwen4-UD-Q4_K_M-00002-of-00002.gguf").as_deref(), Some("Q4_K_M"));
     }

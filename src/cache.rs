@@ -54,12 +54,19 @@ pub fn model_file(paths: &Paths, id: &str) -> Option<PathBuf> {
     let mut found: Vec<PathBuf> = snapshot_files(&snapshots(paths, repo))
         .into_iter()
         .filter(|p| {
-            let n = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
-            n.ends_with(".gguf") && n.contains(&quant) && !n.starts_with("mmproj") && !n.starts_with("mtp")
+            let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let n = name.to_lowercase();
+            n.ends_with(".gguf") && n.contains(&quant) && !is_sidecar(&name)
         })
         .collect();
     found.sort();
     found.into_iter().next()
+}
+
+/// A file llama.cpp's downloader pairs with a model rather than lists as one: a vision projector, an MTP head or a
+/// DFlash draft (its keyword anywhere in the name, matched as llama.cpp does: case and all).
+pub fn is_sidecar(name: &str) -> bool {
+    ["mmproj", "mtp-", "dflash-"].iter().any(|k| name.contains(k))
 }
 
 /// Whether the model (owner/repo:QUANT) is downloaded.

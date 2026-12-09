@@ -116,3 +116,4 @@ pub fn size_for(paths: &Paths, cfg: &Config, id: &str) -> u64 {
     let settings = crate::presets::effective(cfg, &records, id);
     settings.get("ple").and_then(|v| v.as_str()).map(|v| v.split(',').filter_map(|p| std::fs::metadata(p.trim()).ok()).map(|m| m.len()).sum()).unwrap_or(0)
 }
+
