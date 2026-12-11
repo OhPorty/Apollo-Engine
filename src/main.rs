@@ -409,9 +409,24 @@ fn model_spec(spec: &str) -> (String, Option<String>) {
     for prefix in ["hf.co/", "huggingface.co/", "www.huggingface.co/"] {
         s = s.strip_prefix(prefix).unwrap_or(s);
     }
+    // A link to a file in the repository names the quantization: ?show_file_info=FILE, /blob/main/FILE or
+    // /resolve/main/FILE (a page of the repository, /tree/main/..., names none).
+    let (s, query) = s.split_once('?').unwrap_or((s, ""));
+    let s = s.split('#').next().unwrap_or(s);
+    let mut linked = query.split('&').find_map(|kv| kv.strip_prefix("show_file_info=")).map(str::to_string);
+    let mut s = s.to_string();
+    for page in ["/blob/", "/resolve/", "/tree/"] {
+        if let Some(i) = s.find(page) {
+            let file = s[i + page.len()..].split_once('/').map(|(_, f)| f.to_string());
+            if page != "/tree/" && linked.is_none() {
+                linked = file;
+            }
+            s.truncate(i);
+        }
+    }
     let (repo, quant) = match s.split_once(':') {
         Some((r, q)) => (r.trim_end_matches('/').to_string(), Some(q.to_string())),
-        None => (s.trim_end_matches('/').to_string(), None),
+        None => (s.trim_end_matches('/').to_string(), linked.filter(|f| f.to_lowercase().ends_with(".gguf"))),
     };
     // A file's name: its quantization, or the name itself (matched against the repository's files).
     let quant = quant.map(|q| if q.to_lowercase().ends_with(".gguf") { quants(&[(q.clone(), 0)]).into_iter().next().map(|(x, _)| x).unwrap_or_else(|| q[..q.len() - 5].to_string()) } else { q });
@@ -439,8 +454,9 @@ fn pull(paths: &Paths, cfg: &Config, spec: &str, given: Given, asking: bool) -> 
     let token = cfg.hf_token();
     let token = token.as_deref();
     let tree = hf::tree(&repo, token)?;
-    let names: Vec<String> = tree.iter().map(|f| f.path.clone()).collect();
-    let files: Vec<(String, u64)> = tree.iter().filter(|f| f.path.ends_with(".gguf") && !f.path.rsplit('/').next().unwrap_or(&f.path).to_lowercase().starts_with("mmproj")).map(|f| (f.path.clone(), f.size)).collect();
+    // N-gram tables published on their own aren't quantizations of the model (an ngram-Q8_0.gguf is no Q8_0).
+    let names: Vec<String> = tree.iter().filter(|f| !tables::may_be_table(&f.path)).map(|f| f.path.clone()).collect();
+    let files: Vec<(String, u64)> = tree.iter().filter(|f| f.path.ends_with(".gguf") && !tables::may_be_table(&f.path) && !f.path.rsplit('/').next().unwrap_or(&f.path).to_lowercase().starts_with("mmproj")).map(|f| (f.path.clone(), f.size)).collect();
     let quants = quants(&files);
     let others = |except: &str| quants.iter().filter(|(q, _)| q != except).map(|(q, s)| format!("{q} ({})", util::human_bytes(*s))).collect::<Vec<_>>().join(", ");
 
@@ -488,15 +504,25 @@ fn pull(paths: &Paths, cfg: &Config, spec: &str, given: Given, asking: bool) -> 
         chosen.mtp = Some(yes_no(given.mtp, before.mtp, "Use multi-token prediction (MTP), for faster writing?")?);
     }
 
-    // The n-gram table: the one built in, or one the repository offers at another precision.
-    let bundled = first.as_deref().and_then(|f| tables::bundled(&repo, f, token));
+    // The n-gram table: the one built in, or one the repository offers at another precision (the only way, when the
+    // part of the model that holds it isn't there).
+    let bundled = first.as_deref().and_then(|f| tables::bundled(&repo, f, &names, token));
+    let built_in = bundled.as_ref().and_then(|b| b.kind.clone());
     let tables_offered = tables::offered(&repo, &tree, token);
-    let alternatives: Vec<&tables::Table> = tables_offered.iter().filter(|t| Some(&t.kind) != bundled.as_ref().map(|b| &b.kind)).collect();
+    let alternatives: Vec<&tables::Table> = tables_offered.iter().filter(|t| Some(&t.kind) != built_in.as_ref()).collect();
+    if let Some(tables::Bundled { kind: None, part: Some(part) }) = &bundled
+        && alternatives.is_empty()
+    {
+        bail!(
+            "{repo}'s {quant} comes in {} parts, and part {} ({}) isn't in the repository; no n-gram table to put in its place is either, so it can't be downloaded",
+            part.count, part.no, part.file
+        );
+    }
     let mut table = None;
     if !alternatives.is_empty() {
         let mut options: Vec<(String, String)> = vec![];
-        if let Some(b) = &bundled {
-            options.push(("bundled".into(), format!("{}, the one the model comes with", b.kind)));
+        if let Some(b) = &built_in {
+            options.push(("bundled".into(), format!("{b}, the one the model comes with")));
         }
         for t in &alternatives {
             let quality = match t.kind.as_str() {
@@ -766,6 +792,13 @@ mod tests {
         assert_eq!(model_spec("XHToken/Spark-X2.6-1.7B-GGUF:Q8_0"), spark);
         assert_eq!(model_spec("unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M"), ("unsloth/Qwen4-35B-A3B-GGUF".to_string(), Some("UD-Q4_K_M".to_string())));
         assert_eq!(model_spec("hf.co/owner/repo"), ("owner/repo".to_string(), None));
+        // A link to one of its files, as Hugging Face shows them.
+        let gsq = ("ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF".to_string(), Some("IQ3_XXS".to_string()));
+        assert_eq!(model_spec("https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF?show_file_info=Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"), gsq);
+        assert_eq!(model_spec("https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/blob/main/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"), gsq);
+        assert_eq!(model_spec("https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf?download=true"), ("unsloth/Qwen4-35B-A3B-GGUF".to_string(), Some("UD-Q4_K_M".to_string())));
+        assert_eq!(model_spec("https://huggingface.co/owner/repo/tree/main/UD-Q4_K_M"), ("owner/repo".to_string(), None));
+        assert_eq!(model_spec("https://huggingface.co/owner/repo#files"), ("owner/repo".to_string(), None));
     }
 
     #[test]

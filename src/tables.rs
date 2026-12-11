@@ -2,8 +2,9 @@
 // in for each token. llama.cpp reads its rows from disk as they are needed (--lazy-mode), so the table lives on the
 // SSD, not in RAM or VRAM; Apollo keeps it that way for every model that has one.
 //
-// Some repositories also publish the table at other precisions as files of their own, beside the quantizations. When
-// a quantization keeps its table in a part of its own (Qwen4's: part 2 of 2), the table chosen takes that part's place
+// Some repositories also publish the table at other precisions as files of their own, beside the quantizations (some
+// publish it only that way, leaving out the part of each quantization that would hold it). When a quantization keeps
+// its table in a part of its own (Qwen4's: part 2 of 2), or that part is left out, the table chosen takes its place
 // in llama.cpp's cache before the model is downloaded, renumbered as that part: llama.cpp takes a file it finds there
 // as the part, so the table the model came with is never downloaded. Otherwise the table chosen is kept in
 // ~/.apollo/tables and given to llama-server with --ple, and the one built in stays (unread).
@@ -27,15 +28,23 @@ pub struct Table {
     pub kind: String,
 }
 
+/// Whether a file in a repository may be an n-gram table published on its own, by its name: a GGUF named for the
+/// table (ngram, engram, per_layer, ple) or one hidden from model scanners as .gguf_file. Its header decides (offered).
+pub fn may_be_table(path: &str) -> bool {
+    let p = path.to_lowercase();
+    if p.contains("imatrix") {
+        return false;
+    }
+    let named = regex::Regex::new(r"(^|[/_.-])(e?n-?gram|per[_-]?layer|ple)([/_.-]|$)").expect("valid");
+    p.ends_with(".gguf_file") || (p.ends_with(".gguf") && named.is_match(&p))
+}
+
 /// The tables a repository offers as files of their own, smallest first: the files that hold nothing but the table,
 /// read from their headers.
 pub fn offered(repo: &str, tree: &[hf::File], token: Option<&str>) -> Vec<Table> {
     let mut out: Vec<Table> = tree
         .iter()
-        .filter(|f| {
-            let p = f.path.to_lowercase();
-            !p.contains("imatrix") && (p.ends_with(".gguf_file") || (p.contains("engram") && p.ends_with(".gguf")))
-        })
+        .filter(|f| may_be_table(&f.path))
         .filter_map(|f| {
             let tensors = hf::head(repo, &f.path, token, |r| gguf::tensor_types(r)).ok()?;
             let [(name, kind)] = tensors.as_slice() else { return None };
@@ -46,11 +55,11 @@ pub fn offered(repo: &str, tree: &[hf::File], token: Option<&str>) -> Vec<Table>
     out
 }
 
-/// The table built into a quantization's files.
+/// The table of a quantization's files: built in, or left out for one published on its own to take its place.
 pub struct Bundled {
-    /// Its precision.
-    pub kind: String,
-    /// The part of a split file that holds the table and nothing else, when it has one.
+    /// Its precision; None when the part that holds it isn't in the repository.
+    pub kind: Option<String>,
+    /// The part of a split file that holds the table and nothing else (or would), when it has one.
     pub part: Option<Part>,
 }
 
@@ -61,9 +70,10 @@ pub struct Part {
     pub count: u16,
 }
 
-/// The table built into a quantization's files (`first` is its first file), if it has one. The later parts of a
-/// split file are read first: a repository that offers tables puts the table in a part of its own.
-pub fn bundled(repo: &str, first: &str, token: Option<&str>) -> Option<Bundled> {
+/// The table of a quantization's files (`first` is its first file; `present` the repository's files): the one built
+/// in, if it has one, else a part of the split file the repository leaves out, where a table goes. The later parts are
+/// read first: a repository that offers tables puts the table in a part of its own.
+pub fn bundled(repo: &str, first: &str, present: &[String], token: Option<&str>) -> Option<Bundled> {
     let parts: Vec<(String, Option<(u16, u16)>)> = match regex::Regex::new(r"^(.*)-00001-of-(\d{5})\.gguf$").ok()?.captures(first) {
         Some(c) => {
             let n: u16 = c[2].parse().unwrap_or(1);
@@ -71,15 +81,22 @@ pub fn bundled(repo: &str, first: &str, token: Option<&str>) -> Option<Bundled> 
         }
         None => vec![(first.to_string(), None)],
     };
+    let mut missing = None;
     for (f, number) in parts {
+        if !present.contains(&f) {
+            if let (None, Some((no, count))) = (&missing, number) {
+                missing = Some(Part { file: f.clone(), no, count });
+            }
+            continue;
+        }
         if let Ok(tensors) = hf::head(repo, &f, token, |r| gguf::tensor_types(r))
             && let Some((_, kind)) = tensors.iter().find(|(n, _)| n == TENSOR)
         {
             let part = number.filter(|_| tensors.len() == 1).map(|(no, count)| Part { file: f.clone(), no, count });
-            return Some(Bundled { kind: gguf::type_name(*kind), part });
+            return Some(Bundled { kind: Some(gguf::type_name(*kind)), part });
         }
     }
-    None
+    missing.map(|part| Bundled { kind: None, part: Some(part) })
 }
 
 /// Put a file in a part's place in llama.cpp's cache: downloaded (and checked) into the repository's blobs, renumbered
@@ -165,3 +182,41 @@ pub fn size_for(paths: &Paths, cfg: &Config, id: &str) -> u64 {
     settings.get("ple").and_then(|v| v.as_str()).map(|v| v.split(',').filter_map(|p| std::fs::metadata(p.trim()).ok()).map(|m| m.len()).sum()).unwrap_or(0)
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tables_are_known_by_name_before_their_header_is_read() {
+        for p in ["engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file", "ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf", "m-per_layer-BF16.gguf", "ple/m-Q8_0.gguf", "m-n-gram-Q5_1.gguf"] {
+            assert!(may_be_table(p), "{p}");
+        }
+        for p in ["Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf", "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf", "imatrix_unsloth.gguf_file", "mmproj-BF16.gguf", "people-Q8_0.gguf", "simple-Q4_0.gguf"] {
+            assert!(!may_be_table(p), "{p}");
+        }
+    }
+
+    /// Reaches Hugging Face (headers only, nothing downloaded): `cargo test -- --ignored`.
+    #[test]
+    #[ignore]
+    fn a_left_out_part_is_where_a_table_goes_and_a_built_in_one_is_found() {
+        let ista = "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF";
+        let tree = hf::tree(ista, None).unwrap();
+        let names: Vec<String> = tree.iter().map(|f| f.path.clone()).collect();
+        let b = bundled(ista, "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf", &names, None).unwrap();
+        assert_eq!(b.kind, None);
+        let part = b.part.unwrap();
+        assert_eq!((part.file.as_str(), part.no, part.count), ("Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf", 2, 2));
+        let kinds: Vec<String> = offered(ista, &tree, None).into_iter().map(|t| t.kind).collect();
+        assert_eq!(kinds, ["Q8_0", "BF16"]);
+
+        let unsloth = "unsloth/Qwen4-35B-A3B-GGUF";
+        let tree = hf::tree(unsloth, None).unwrap();
+        let names: Vec<String> = tree.iter().map(|f| f.path.clone()).collect();
+        let b = bundled(unsloth, "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf", &names, None).unwrap();
+        assert_eq!(b.kind.as_deref(), Some("IQ4_NL"));
+        assert_eq!(b.part.unwrap().no, 2);
+        assert_eq!(offered(unsloth, &tree, None).len(), 4);
+    }
+}
