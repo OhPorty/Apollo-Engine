@@ -26,6 +26,10 @@ pub struct Record {
     /// The person's answers when the model was pulled, offered again as the defaults when it is pulled again.
     #[serde(default)]
     pub chosen: Choices,
+    /// The thinking levels the model's chat template declares (none in it: empty), read when it was pulled; reported
+    /// to apps. Not yet read for a model pulled before Apollo did this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<crate::thinking::Thinking>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Default, Debug, PartialEq)]

@@ -9,6 +9,9 @@
 // with that window, through llama-server as always: Apollo is never between an app and a model.
 //
 //   GET /apollo    {"apollo": "<version>"}, to tell Apollo is there
+//   GET /models    {"models": [{"id": "owner/repo:QUANT", "thinking": {"values": ["xhigh", "high", "low", "off"],
+//                  "default": "high"}}, ...]}: each downloaded model's thinking levels as its chat template names
+//                  them (read when it was pulled; "thinking" left out for a model whose template names none)
 
 use crate::config::Config;
 use crate::paths::Paths;
@@ -79,15 +82,48 @@ fn answer(mut stream: TcpStream, paths: &Paths, cfg: &Config) -> Result<()> {
     let (status, reply) = match (method, path) {
         _ if !allowed => (401, json!({ "error": { "message": "send Apollo's key: Authorization: Bearer <the key in ~/.apollo/api-key>" } })),
         ("GET", "/apollo") => (200, json!({ "apollo": env!("CARGO_PKG_VERSION") })),
+        ("GET", "/models") => match models(paths, cfg) {
+            Ok(v) => (200, v),
+            Err(e) => (500, json!({ "error": { "message": e.to_string() } })),
+        },
         ("POST", "/window") => match serde_json::from_slice::<Value>(&body).map_err(anyhow::Error::from).and_then(|b| window(paths, cfg, &b)) {
             Ok(v) => (200, v),
             Err(e) => (400, json!({ "error": { "message": e.to_string() } })),
         },
-        _ => (404, json!({ "error": { "message": "Apollo answers GET /apollo and POST /window here; models are on llama-server's port" } })),
+        _ => (404, json!({ "error": { "message": "Apollo answers GET /apollo, GET /models and POST /window here; models are on llama-server's port" } })),
     };
     let text = reply.to_string();
     write!(stream, "HTTP/1.1 {status} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", if status == 200 { "OK" } else { "Error" }, text.len())?;
     Ok(())
+}
+
+/// Each downloaded model with the thinking levels its template names. A model pulled before Apollo read them has them
+/// read now, once, into its record.
+fn models(paths: &Paths, cfg: &Config) -> Result<Value> {
+    let server = Server::of(paths, cfg)?;
+    let mut records = Records::load(paths)?;
+    let mut read_now = false;
+    let mut out = Vec::new();
+    for m in server.models(false)? {
+        if !crate::cache::downloaded(paths, &m.id) {
+            continue;
+        }
+        let levels = match records.models.get_mut(&m.id) {
+            Some(r) => r
+                .thinking
+                .get_or_insert_with(|| {
+                    read_now = true;
+                    crate::thinking::read(paths, &m.id)
+                })
+                .clone(),
+            None => crate::thinking::read(paths, &m.id),
+        };
+        out.push(if levels.values.is_empty() { json!({ "id": m.id }) } else { json!({ "id": m.id, "thinking": levels }) });
+    }
+    if read_now {
+        records.save(paths)?;
+    }
+    Ok(json!({ "models": out }))
 }
 
 /// Have `model` run with the window `ctx` (0: the model's full window) from its next load on.

@@ -13,6 +13,10 @@ llama.cpp option, and its speed. Apollo is the manager around it:
   sampling its makers recommend in the model card (thinking mode for general tasks, when the card lists several), with
   the line it came from (`apollo show`). Split models kept in a folder per quantization are found too. Anything
   undocumented is left to llama.cpp's defaults and the settings in the model file itself.
+- **Thinking levels, known before a model runs:** when a model is pulled, Apollo reads the thinking levels its own
+  chat template names (in the GGUF's metadata) and the one it uses unasked, and reports them to apps
+  (`GET /models` on the port after llama-server's, the same shape as Ollama's `thinking`: `{"values": [...],
+  "default": "..."}`), so an app can offer each model's real levels without loading it. `apollo show` lists them.
 - **An engine you can update:** `apollo engine update` installs the newest official llama.cpp release built for your
   hardware, checks that it starts and sees your GPU before using it, and keeps earlier builds to switch back to.
   `apollo engine build` compiles llama.cpp here instead, for exactly your GPU.
@@ -113,7 +117,7 @@ Everything lives in `~/.apollo` (or `$APOLLO_HOME`):
 | | |
 |---|---|
 | `config.toml` | your settings: where it listens (`host`), port, idle time, how many models at once, a Hugging Face token, llama-server settings for every model (`[defaults]`) or for one (`[models."owner/repo:QUANT"]`). Written with explanations the first time, never rewritten. |
-| `api-key` | the key every request needs once `host` lets other computers in (`"0.0.0.0"` for your network): made on first use, readable by you only; `apollo key` prints it. Send it as `Authorization: Bearer <key>`, to llama-server and to the window port |
+| `api-key` | the key every request needs once `host` lets other computers in (`"0.0.0.0"` for your network): made on first use, readable by you only; `apollo key` prints it. Send it as `Authorization: Bearer <key>`, to llama-server and to the port after it (windows, thinking levels) |
 | `models.toml` | the recommended settings Apollo found for each model, with their sources |
 | `presets.ini` | generated from the two for llama-server |
 | `engines/` | installed llama.cpp builds; `current` points at the one in use |

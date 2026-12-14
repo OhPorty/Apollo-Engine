@@ -12,6 +12,7 @@ mod paths;
 mod presets;
 mod server;
 mod tables;
+mod thinking;
 mod util;
 
 use cache::{model_file, model_size};
@@ -388,6 +389,11 @@ fn show(paths: &Paths, cfg: &Config, name: &str) -> Result<()> {
             println!("    {k} = {v}{}", if mine { "   (yours, from config.toml)" } else { "" });
         }
     }
+    let levels = records.models.get(&id).and_then(|r| r.thinking.clone()).unwrap_or_else(|| thinking::read(paths, &id));
+    if !levels.values.is_empty() {
+        let unasked = levels.default.as_ref().map(|d| format!(" ({d} unasked)")).unwrap_or_default();
+        println!("  thinking: {}{unasked}, as the model's chat template names them", levels.values.join(", "));
+    }
     if let Some(r) = records.models.get(&id) {
         for src in &r.sources {
             println!("  from:     {src}");
@@ -635,6 +641,7 @@ fn pull(paths: &Paths, cfg: &Config, spec: &str, given: Given, asking: bool) -> 
     }
     rec.chosen = chosen;
     presets::use_choices(&mut rec, table_path.as_deref(), bundled.is_some(), in_place);
+    rec.thinking = Some(thinking::read(paths, &m.id));
     let mut records = Records::load(paths)?;
     records.models.insert(m.id.clone(), rec);
     records.save(paths)?;
