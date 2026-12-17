@@ -499,6 +499,9 @@ fn pull(paths: &Paths, cfg: &Config, spec: &str, given: Given, asking: bool) -> 
         }
         None => asked.clone(),
     };
+    // Loaded by that name, llama-server takes the first file it fits, which may be another one (and downloads it):
+    // a model whose name first fits another file is given its file by name.
+    let pinned = file_for(&names, &quant).filter(|f| id.split_once(':').and_then(|(_, tag)| file_for(&names, tag)).as_ref() != Some(f));
     let before = Records::load(paths)?.models.iter().find(|(k, _)| same_model(k, &id)).map(|(_, r)| r.chosen.clone()).unwrap_or_default();
     let yes_no = |given: Option<bool>, before: Option<bool>, question: &str| -> Result<bool> {
         match given {
@@ -584,6 +587,8 @@ fn pull(paths: &Paths, cfg: &Config, spec: &str, given: Given, asking: bool) -> 
     // there, never downloads the one the model came with (see tables.rs).
     let rev = hf::revision(&repo, token)?;
     let part = bundled.as_ref().and_then(|b| b.part.as_ref());
+    // A download that fails leaves nothing: what it added to the repository's folder goes.
+    let before = cache::before(paths, &repo);
     let mut in_place = false;
     if let Some(part) = part {
         let file = |path: &str| tree.iter().find(|f| f.path == path).ok_or_else(|| anyhow::anyhow!("{repo} no longer has {path}"));
@@ -608,34 +613,47 @@ fn pull(paths: &Paths, cfg: &Config, spec: &str, given: Given, asking: bool) -> 
     }
     let have = s.models(true)?.into_iter().find(|m| same_model(&m.id, &id) && m.status.value != "incomplete" && m.status.value != "downloading");
     let sidecar_name = |k: &&str| if *k == "mtp" { "MTP head" } else { "vision projector" };
-    if let Some(m) = &have {
-        // llama-server downloads nothing for a model it has: what changed on Hugging Face since is fetched here.
-        let fetch = |f: &hf::File, dest: &std::path::Path| {
-            println!("Downloading {} ({})...", f.path.rsplit('/').next().unwrap_or(&f.path), util::human_bytes(f.size));
-            util::download(&hf::url(&repo, &f.path), dest, Some(f.size), f.sha256.as_deref(), token)
-        };
-        let done = cache::update(paths, &m.id, &rev, &tree, &fetch)?;
-        if done.changed.is_empty() {
-            println!("{id} is downloaded and up to date; looking up its settings again.");
+    let fetched = (|| -> Result<server::Model> {
+        if let Some(m) = &have {
+            // llama-server downloads nothing for a model it has: what changed on Hugging Face since is fetched here.
+            let fetch = |f: &hf::File, dest: &std::path::Path| {
+                println!("Downloading {} ({})...", f.path.rsplit('/').next().unwrap_or(&f.path), util::human_bytes(f.size));
+                util::download(&hf::url(&repo, &f.path), dest, Some(f.size), f.sha256.as_deref(), token)
+            };
+            let done = cache::update(paths, &m.id, &rev, &tree, &fetch)?;
+            if done.changed.is_empty() {
+                println!("{id} is downloaded and up to date; looking up its settings again.");
+            } else {
+                println!("Updated {id} to the repository's latest ({} file{} changed).", done.changed.len(), if done.changed.len() == 1 { "" } else { "s" });
+            }
+            if !done.gone.is_empty() {
+                println!("The repository no longer has {}; the copies here are kept.", done.gone.join(", "));
+            }
+            // llama-server adds nothing to a model it has: a sidecar asked for now comes only with a fresh download.
+            let missing: Vec<&str> = sidecars.iter().filter(|k| !m.sidecars.iter().any(|x| x == *k)).map(sidecar_name).collect();
+            if !missing.is_empty() {
+                println!("It was downloaded without its {}; to get that, remove it (apollo rm) and pull it again.", missing.join(" and "));
+            }
         } else {
-            println!("Updated {id} to the repository's latest ({} file{} changed).", done.changed.len(), if done.changed.len() == 1 { "" } else { "s" });
+            let extras: Vec<&str> = sidecars.iter().map(sidecar_name).collect();
+            readable(paths, &repo, &quant, &names, token)?;
+            println!("Downloading {id}{}...", if extras.is_empty() { String::new() } else { format!(" with its {}", extras.join(" and ")) });
+            s.download(&asked, &sidecars)?;
         }
-        if !done.gone.is_empty() {
-            println!("The repository no longer has {}; the copies here are kept.", done.gone.join(", "));
+        let got = s.models(true)?.into_iter().find(|m| same_model(&m.id, &id));
+        got.ok_or_else(|| anyhow::anyhow!("the download finished, but the server doesn't list {id}"))
+    })();
+    let m = match fetched {
+        Ok(m) => m,
+        Err(e) => {
+            let freed = cache::undo(&before);
+            let _ = s.models(true);
+            if freed > 0 {
+                eprintln!("Removed the {} this download left.", util::human_bytes(freed));
+            }
+            return Err(e);
         }
-        // llama-server adds nothing to a model it has: a sidecar asked for now comes only with a fresh download.
-        let missing: Vec<&str> = sidecars.iter().filter(|k| !m.sidecars.iter().any(|x| x == *k)).map(sidecar_name).collect();
-        if !missing.is_empty() {
-            println!("It was downloaded without its {}; to get that, remove it (apollo rm) and pull it again.", missing.join(" and "));
-        }
-    } else {
-        let extras: Vec<&str> = sidecars.iter().map(sidecar_name).collect();
-        readable(paths, &repo, &quant, &names, token)?;
-        println!("Downloading {id}{}...", if extras.is_empty() { String::new() } else { format!(" with its {}", extras.join(" and ")) });
-        s.download(&asked, &sidecars)?;
-    }
-    let got = s.models(true)?.into_iter().find(|m| same_model(&m.id, &id));
-    let Some(m) = got else { bail!("the download finished, but the server doesn't list {id}") };
+    };
     let table_path = match table {
         Some(t) if !in_place => Some(tables::fetch(paths, &repo, t, token)?),
         _ => None,
@@ -651,6 +669,10 @@ fn pull(paths: &Paths, cfg: &Config, spec: &str, given: Given, asking: bool) -> 
     rec.chosen = chosen;
     presets::use_choices(&mut rec, table_path.as_deref(), bundled.is_some(), in_place);
     rec.thinking = Some(thinking::read(paths, &m.id));
+    if let Some(f) = &pinned {
+        rec.settings.insert("hf-file".into(), toml::Value::String(f.clone()));
+        rec.sources.push(format!("hf-file: llama.cpp's name for the model, {}, first fits another file of the repository", m.id));
+    }
     let mut records = Records::load(paths)?;
     records.models.insert(m.id.clone(), rec);
     records.save(paths)?;

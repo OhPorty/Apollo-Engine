@@ -269,6 +269,88 @@ fn snapshot_files_in(snap: &Path) -> Vec<PathBuf> {
     files
 }
 
+/// What a repository's folder in the cache held before a download (its files, links and blobs), so that a download that
+/// fails can be taken back: nothing it left stays.
+pub struct Before {
+    repo_dir: PathBuf,
+    existed: bool,
+    entries: std::collections::HashSet<PathBuf>,
+}
+
+/// The files under `dir`, links not followed.
+fn entries_in(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut dirs = vec![dir.to_path_buf()];
+    while let Some(d) = dirs.pop() {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                dirs.push(e.path());
+            } else {
+                found.push(e.path());
+            }
+        }
+    }
+    found
+}
+
+pub fn before(paths: &Paths, repo: &str) -> Before {
+    let repo_dir = snapshots(paths, repo).parent().expect("in a repository").to_path_buf();
+    Before { existed: repo_dir.exists(), entries: entries_in(&repo_dir).into_iter().collect(), repo_dir }
+}
+
+/// Remove what was added to the repository's folder since `before` (finished files and unfinished ones), and the folder
+/// itself if it wasn't there. Returns the bytes freed.
+pub fn undo(b: &Before) -> u64 {
+    let mut bytes = 0;
+    for p in entries_in(&b.repo_dir).into_iter().filter(|p| !b.entries.contains(p)) {
+        let size = std::fs::symlink_metadata(&p).map(|m| if m.is_file() { m.len() } else { 0 }).unwrap_or(0);
+        if std::fs::remove_file(&p).is_ok() {
+            bytes += size;
+        }
+    }
+    if b.existed {
+        for sub in ["snapshots", "blobs"] {
+            for e in std::fs::read_dir(b.repo_dir.join(sub)).into_iter().flatten().flatten() {
+                if e.file_type().is_ok_and(|t| t.is_dir()) {
+                    remove_empty_dirs(&e.path());
+                }
+            }
+        }
+    } else {
+        let _ = std::fs::remove_dir_all(&b.repo_dir);
+    }
+    bytes
+}
+
+/// Remove downloads that stopped: llama.cpp's unfinished files (….downloadInProgress) not written to for `idle`, and the
+/// folder of a repository left with nothing downloaded. Returns the repositories and the bytes freed.
+pub fn clear_unfinished(paths: &Paths, idle: std::time::Duration) -> Vec<(String, u64)> {
+    let mut freed = Vec::new();
+    for repo_dir in std::fs::read_dir(&paths.cache).into_iter().flatten().flatten().map(|e| e.path()) {
+        let Some(name) = repo_dir.file_name().map(|n| n.to_string_lossy().into_owned()) else { continue };
+        let Some(repo) = name.strip_prefix("models--") else { continue };
+        let mut bytes = 0;
+        let mut any = false;
+        for p in entries_in(&repo_dir) {
+            if !p.to_string_lossy().ends_with(".downloadInProgress") {
+                continue;
+            }
+            let Ok(m) = std::fs::metadata(&p) else { continue };
+            if m.modified().ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age >= idle) && std::fs::remove_file(&p).is_ok() {
+                bytes += m.len();
+                any = true;
+            }
+        }
+        if any && snapshot_files(&repo_dir.join("snapshots")).is_empty() {
+            let _ = std::fs::remove_dir_all(&repo_dir);
+        }
+        if any {
+            freed.push((repo.replacen("--", "/", 1), bytes));
+        }
+    }
+    freed
+}
+
 /// Remove the folders left empty under `dir`, and `dir` itself if nothing is left.
 fn remove_empty_dirs(dir: &Path) {
     for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
@@ -394,6 +476,52 @@ mod tests {
         assert!(!repo.join("snapshots/aaa/Q4").exists(), "the older snapshot's replaced folder goes");
         assert!(repo.join("snapshots/bbb/Q4/m-00001.gguf").exists());
         assert_eq!(prune(&paths), vec![], "nothing more the second time");
+        std::fs::remove_dir_all(&cache).unwrap();
+    }
+
+    #[test]
+    fn a_download_that_fails_leaves_nothing_and_stopped_downloads_go() {
+        let cache = std::env::temp_dir().join(format!("apollo-undo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cache);
+        let mut paths = Paths::new().unwrap();
+        paths.cache = cache.clone();
+        let repo = cache.join("models--o--m-GGUF");
+        let blobs = repo.join("blobs");
+        std::fs::create_dir_all(&blobs).unwrap();
+        std::fs::create_dir_all(repo.join("snapshots/aaa")).unwrap();
+        std::fs::write(blobs.join("q8"), [0u8; 5]).unwrap();
+        symlink(blobs.join("q8"), repo.join("snapshots/aaa/m-Q8_0.gguf")).unwrap();
+
+        // Another quantization of a repository already here: only what the download added goes.
+        let b = before(&paths, "o/m-GGUF");
+        std::fs::write(blobs.join("q2"), [0u8; 7]).unwrap();
+        std::fs::write(blobs.join("pq2.downloadInProgress"), [0u8; 3]).unwrap();
+        std::fs::create_dir_all(repo.join("snapshots/bbb")).unwrap();
+        symlink(blobs.join("q2"), repo.join("snapshots/bbb/m-Q2_0.gguf")).unwrap();
+        assert_eq!(undo(&b), 10);
+        let mut left: Vec<PathBuf> = entries_in(&repo).into_iter().map(|p| p.strip_prefix(&repo).unwrap().to_path_buf()).collect();
+        left.sort();
+        assert_eq!(left, [PathBuf::from("blobs/q8"), PathBuf::from("snapshots/aaa/m-Q8_0.gguf")]);
+        assert!(!repo.join("snapshots/bbb").exists());
+
+        // A repository that wasn't here goes whole.
+        let b = before(&paths, "o/new-GGUF");
+        let fresh = cache.join("models--o--new-GGUF");
+        std::fs::create_dir_all(fresh.join("blobs")).unwrap();
+        std::fs::write(fresh.join("blobs/x.downloadInProgress"), [0u8; 2]).unwrap();
+        undo(&b);
+        assert!(!fresh.exists());
+
+        // Unfinished files: kept while recent, gone once idle; a repository with nothing finished goes with them.
+        std::fs::create_dir_all(fresh.join("blobs")).unwrap();
+        std::fs::write(fresh.join("blobs/x.downloadInProgress"), [0u8; 2]).unwrap();
+        std::fs::write(blobs.join("y.downloadInProgress"), [0u8; 4]).unwrap();
+        assert_eq!(clear_unfinished(&paths, std::time::Duration::from_secs(600)), vec![]);
+        let mut freed = clear_unfinished(&paths, std::time::Duration::ZERO);
+        freed.sort();
+        assert_eq!(freed, vec![("o/m-GGUF".to_string(), 4), ("o/new-GGUF".to_string(), 2)]);
+        assert!(!fresh.exists());
+        assert!(repo.join("snapshots/aaa/m-Q8_0.gguf").exists(), "a repository with a model keeps it");
         std::fs::remove_dir_all(&cache).unwrap();
     }
 }

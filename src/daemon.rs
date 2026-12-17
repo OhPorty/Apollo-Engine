@@ -102,6 +102,10 @@ fn supervise(paths: &Paths, cfg: &Config) -> Result<()> {
     for (repo, bytes) in crate::cache::prune(paths) {
         log(&format!("removed {:.1} GB of {repo} that a newer download replaced", bytes as f64 / 1e9));
     }
+    // Downloads that stopped part way (the server or a pull ended): nothing is downloading yet, so every one goes.
+    for (repo, bytes) in crate::cache::clear_unfinished(paths, Duration::ZERO) {
+        log(&format!("removed {:.1} GB of {repo} that a download left unfinished", bytes as f64 / 1e9));
+    }
     // What was kept for models that are no longer downloaded goes: llama-server would list them as models.
     match presets::prune(paths) {
         Ok(gone) if !gone.is_empty() => log(&format!("forgot models that are no longer downloaded: {}", gone.join(", "))),
@@ -121,6 +125,7 @@ fn supervise(paths: &Paths, cfg: &Config) -> Result<()> {
     let mut restarts: Vec<Instant> = vec![];
     let mut router = spawn_router(paths, cfg)?;
     let mut last_sweep = Instant::now();
+    let mut last_unfinished = Instant::now();
     loop {
         if STOP.load(Ordering::SeqCst) {
             log("stopping");
@@ -147,6 +152,14 @@ fn supervise(paths: &Paths, cfg: &Config) -> Result<()> {
                         Err(e) => log(&format!("couldn't unload {}: {e}", m.id)),
                     }
                 }
+            }
+        }
+        // A download nothing has written to for 10 minutes was abandoned (a load that went to another file, a pull that
+        // was stopped): its unfinished files go.
+        if last_unfinished.elapsed() > Duration::from_secs(60) {
+            last_unfinished = Instant::now();
+            for (repo, bytes) in crate::cache::clear_unfinished(paths, Duration::from_secs(600)) {
+                log(&format!("removed {:.1} GB of {repo} that a download left unfinished", bytes as f64 / 1e9));
             }
         }
         std::thread::sleep(Duration::from_millis(500));
