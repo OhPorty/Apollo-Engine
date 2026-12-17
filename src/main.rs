@@ -489,7 +489,16 @@ fn pull(paths: &Paths, cfg: &Config, spec: &str, given: Given, asking: bool) -> 
             }
         }
     };
-    let id = format!("{repo}:{quant}");
+    // The file is always the one asked for; llama-server lists it under the last word of its name, which can be
+    // another file's too (…-Q2_0-mtp.gguf and …-PQ2_0-mtp.gguf are both MTP), so that name only finds it afterwards.
+    let asked = format!("{repo}:{quant}");
+    let id = match listed_tag(&names, &quant) {
+        Some(tag) => {
+            println!("llama.cpp lists the file for {quant} as {repo}:{tag}, so that is its name here.");
+            format!("{repo}:{tag}")
+        }
+        None => asked.clone(),
+    };
     let before = Records::load(paths)?.models.iter().find(|(k, _)| same_model(k, &id)).map(|(_, r)| r.chosen.clone()).unwrap_or_default();
     let yes_no = |given: Option<bool>, before: Option<bool>, question: &str| -> Result<bool> {
         match given {
@@ -623,7 +632,7 @@ fn pull(paths: &Paths, cfg: &Config, spec: &str, given: Given, asking: bool) -> 
         let extras: Vec<&str> = sidecars.iter().map(sidecar_name).collect();
         readable(paths, &repo, &quant, &names, token)?;
         println!("Downloading {id}{}...", if extras.is_empty() { String::new() } else { format!(" with its {}", extras.join(" and ")) });
-        s.download(&id, &sidecars)?;
+        s.download(&asked, &sidecars)?;
     }
     let got = s.models(true)?.into_iter().find(|m| same_model(&m.id, &id));
     let Some(m) = got else { bail!("the download finished, but the server doesn't list {id}") };
@@ -692,6 +701,13 @@ fn file_tag(path: &str) -> Option<String> {
     let stem = regex::Regex::new(r"(?i)^(.+)-\d{5}-of-\d{5}$").ok()?.captures(stem).map(|c| c[1].to_string()).unwrap_or_else(|| stem.to_string());
     let tag = stem.rsplit(['-', '.']).next()?;
     (tag != stem).then(|| tag.to_uppercase())
+}
+
+/// The name llama-server lists a model under when the quantization asked for is a file's whole name, or another word
+/// of it than the last (…-Q2_0-mtp.gguf is listed as MTP); None when it's listed as asked.
+fn listed_tag(names: &[String], quant: &str) -> Option<String> {
+    let tag = file_tag(&file_for(names, quant)?)?;
+    (!same_model(&format!("r:{tag}"), &format!("r:{quant}"))).then_some(tag)
 }
 
 /// A model file as llama.cpp's downloader counts one: not an importance matrix, and not a sidecar (a vision projector,
@@ -789,6 +805,17 @@ mod tests {
         assert_eq!(file_for(&qwen4, "Q4_K_M").as_deref(), Some("UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf"));
         assert_eq!(file_tag("Ternary-Bonsai-2-4B-PQ2_0.gguf").as_deref(), Some("PQ2_0"));
         assert_eq!(file_tag("UD-Q4_K_M/Qwen4-UD-Q4_K_M-00002-of-00002.gguf").as_deref(), Some("Q4_K_M"));
+    }
+
+    #[test]
+    fn a_model_pulled_by_its_file_name_goes_by_the_name_llama_server_lists() {
+        let names: Vec<String> = ["Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf", "Ternary-Bonsai-2.5-27B-Q2_0-mtp.gguf", "Ternary-Bonsai-2.5-27B-Q2_0.gguf", "Ternary-Bonsai-2.5-27B-mmproj-Q8_0.gguf", "UD-Q4_K_M/Qwen4-UD-Q4_K_M-00001-of-00002.gguf"].map(String::from).to_vec();
+        assert_eq!(listed_tag(&names, "Ternary-Bonsai-2.5-27B-Q2_0-mtp").as_deref(), Some("MTP"));
+        // llama.cpp's pick for Q2_0 is the first file with it as a whole word: the -mtp one, listed as MTP too.
+        assert_eq!(listed_tag(&names, "Q2_0").as_deref(), Some("MTP"));
+        assert_eq!(listed_tag(&names[2..], "Q2_0"), None);
+        assert_eq!(listed_tag(&names, "UD-Q4_K_M"), None);
+        assert_eq!(listed_tag(&names, "Q8_0"), None, "no model file for it: left as asked");
     }
 
     #[test]
