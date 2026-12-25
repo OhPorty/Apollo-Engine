@@ -33,6 +33,20 @@ pub fn choose(question: &str, options: &[(String, String)], default: usize) -> R
     }
 }
 
+/// A whole number from `min` to `max`; Enter takes `default`.
+pub fn number(question: &str, min: u32, max: u32, default: u32) -> Result<u32> {
+    loop {
+        let Some(answer) = read(&format!("\n{question} [{default}]: "))? else { return Ok(default) };
+        if answer.is_empty() {
+            return Ok(default);
+        }
+        if let Some(n) = answer.parse::<u32>().ok().filter(|n| (min..=max).contains(n)) {
+            return Ok(n);
+        }
+        println!("  Type a number from {min} to {max}, or press Enter for {default}.");
+    }
+}
+
 pub fn yes_no(question: &str, default: bool) -> Result<bool> {
     loop {
         let Some(answer) = read(&format!("\n{question} [{}]: ", if default { "Y/n" } else { "y/N" }))? else { return Ok(default) };

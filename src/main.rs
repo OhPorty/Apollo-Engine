@@ -65,6 +65,9 @@ enum Cmd {
         /// The KV cache's type, for K and V: f16 (llama.cpp's default), q8_0, q4_0, ...
         #[arg(long)]
         kv: Option<String>,
+        /// For a looped model: how many times it runs its shared layers per token, at most the most it was trained for
+        #[arg(long)]
+        loops: Option<u32>,
         /// Ask nothing: take the defaults (the last answers, when it was pulled before)
         #[arg(short, long)]
         yes: bool,
@@ -132,8 +135,8 @@ fn run() -> Result<()> {
         Cmd::Stop => daemon::stop(&paths),
         Cmd::Status => status(&paths, &cfg),
         Cmd::Key { new } => key(&paths, &cfg, new),
-        Cmd::Pull { model, no_vision, no_mtp, table, kv, yes } => {
-            let given = Given { vision: no_vision.then_some(false), mtp: no_mtp.then_some(false), table, kv };
+        Cmd::Pull { model, no_vision, no_mtp, table, kv, loops, yes } => {
+            let given = Given { vision: no_vision.then_some(false), mtp: no_mtp.then_some(false), table, kv, loops };
             pull(&paths, &cfg, &model, given, ask::interactive(yes))
         }
         Cmd::List => list(&paths, &cfg, false),
@@ -445,6 +448,7 @@ struct Given {
     mtp: Option<bool>,
     table: Option<String>,
     kv: Option<String>,
+    loops: Option<u32>,
 }
 
 fn pull(paths: &Paths, cfg: &Config, spec: &str, given: Given, asking: bool) -> Result<()> {
@@ -517,7 +521,9 @@ fn pull(paths: &Paths, cfg: &Config, spec: &str, given: Given, asking: bool) -> 
     if offered("mmproj") {
         chosen.vision = Some(yes_no(given.vision, before.vision, "Download the vision projector, so the model can read images?")?);
     }
-    let built_in_mtp = first.as_deref().and_then(|f| hf::head(&repo, f, token, |r| Ok(gguf::metadata_prefix(r))).ok()).is_some_and(|m| m.iter().any(|(k, v)| k.ends_with(".nextn_predict_layers") && v.as_int().unwrap_or(0) > 0));
+    // The model file's own keys, from its first megabytes.
+    let meta = first.as_deref().and_then(|f| hf::head(&repo, f, token, |r| Ok(gguf::metadata_prefix(r))).ok()).unwrap_or_default();
+    let built_in_mtp = meta.iter().any(|(k, v)| k.ends_with(".nextn_predict_layers") && v.as_int().unwrap_or(0) > 0);
     if offered("mtp") || built_in_mtp {
         chosen.mtp = Some(yes_no(given.mtp, before.mtp, "Use multi-token prediction (MTP), for faster writing?")?);
     }
@@ -564,6 +570,27 @@ fn pull(paths: &Paths, cfg: &Config, spec: &str, given: Given, asking: bool) -> 
         && !g.eq_ignore_ascii_case("bundled")
     {
         bail!("{repo} offers no n-gram table to choose");
+    }
+
+    // A looped model runs a shared block of layers several times per token: more loops, more accuracy and compute.
+    let loops = presets::Loops::of(&meta);
+    match (&loops, given.loops) {
+        (Some(l), Some(n)) if !(1..=l.max).contains(&n) => bail!("--loops takes 1 to {} for {repo}", l.max),
+        (Some(l), given_loops) => {
+            let default = before.loops.filter(|n| (1..=l.max).contains(n)).unwrap_or(l.own);
+            chosen.loops = Some(match given_loops {
+                Some(n) => n,
+                None if asking => ask::number(
+                    &format!("How many loops? The model runs its shared layers this many times for each token: more is more accurate and slower (1 to {}, its own is {})", l.max, l.own),
+                    1,
+                    l.max,
+                    default,
+                )?,
+                None => default,
+            });
+        }
+        (None, Some(_)) => bail!("{repo} isn't a looped model; --loops is for one that is"),
+        (None, None) => {}
     }
 
     let mut kv_options: Vec<(String, String)> = presets::KV_CHOICES.iter().map(|(k, a)| (k.to_string(), a.to_string())).collect();
@@ -668,6 +695,9 @@ fn pull(paths: &Paths, cfg: &Config, spec: &str, given: Given, asking: bool) -> 
     }
     rec.chosen = chosen;
     presets::use_choices(&mut rec, table_path.as_deref(), bundled.is_some(), in_place);
+    if let Some(l) = &loops {
+        presets::use_loops(&mut rec, l);
+    }
     rec.thinking = Some(thinking::read(paths, &m.id));
     if let Some(f) = &pinned {
         rec.settings.insert("hf-file".into(), toml::Value::String(f.clone()));

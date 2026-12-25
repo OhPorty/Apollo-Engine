@@ -102,10 +102,14 @@ Then point any OpenAI-compatible client at `http://127.0.0.1:11435/v1`, with the
   `apollo pull` downloads its files). Otherwise the one chosen goes to `tables/` and is given with `--ple`. Every
   n-gram table is read from the SSD as the model needs it (`lazy-mode = on`), never held in RAM or VRAM, so a more
   precise table costs disk space, not memory;
+- how many loops, for a looped model (Nemotron-Labs Dory2.0): one that runs a shared block of layers several times
+  for each token, more loops for more accuracy at more compute. The answer is 1 up to the most the model was trained
+  for (its file's `loop_conditioning.max_loops`, else its `num_loops`), the file's own count by default, and is
+  given to llama-server as `override-kv = <arch>.num_loops=int:N`;
 - the KV cache's precision: f16 (llama.cpp's default), q8_0 (half the memory) or q4_0 (a quarter).
 
 The answers are kept in `models.toml` and shown by `apollo show`. Flags answer ahead: `--no-vision`, `--no-mtp`,
-`--table Q8_0` (or `bundled`), `--kv q8_0`; `--yes` asks nothing and takes the defaults, as does a pull without a
+`--table Q8_0` (or `bundled`), `--loops 2`, `--kv q8_0`; `--yes` asks nothing and takes the defaults, as does a pull without a
 terminal (a script).
 
 A model can be named by any part of its name that matches only one model (`apollo show qwen3.6`).

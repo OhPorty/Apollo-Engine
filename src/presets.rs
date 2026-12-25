@@ -44,6 +44,38 @@ pub struct Choices {
     /// The KV cache's type, for both K and V (f16, q8_0, q4_0...).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kv: Option<String>,
+    /// How many times a looped model runs its shared block of layers for each token.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub loops: Option<u32>,
+}
+
+/// A looped model's loop count as its file gives it: a block of layers run again and again for each token, more
+/// loops for more accuracy at more compute (Nemotron-Labs Dory2.0, Nanbeige).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Loops {
+    /// The key llama.cpp reads the count from (dory2.num_loops), which --override-kv replaces.
+    pub key: String,
+    /// The count the file loads with unasked.
+    pub own: u32,
+    /// The most it was trained for: its loop_conditioning.max_loops (or max_loops), else the count it has.
+    pub max: u32,
+}
+
+impl Loops {
+    /// From a model file's metadata; None for a model that doesn't loop (no count, or one loop at most).
+    pub fn of(meta: &BTreeMap<String, crate::gguf::Value>) -> Option<Loops> {
+        let int = |suffix: &str| meta.iter().find(|(k, _)| k.ends_with(suffix)).and_then(|(k, v)| Some((k.clone(), u32::try_from(v.as_int()?).ok()?)));
+        let (key, own) = int(".num_loops")?;
+        let max = int(".loop_conditioning.max_loops").or_else(|| int(".max_loops")).map(|(_, m)| m).unwrap_or(own).max(own);
+        (max > 1).then_some(Loops { key, own: own.max(1), max })
+    }
+}
+
+/// The loop count chosen, as llama-server's --override-kv of the key the model reads it from.
+pub fn use_loops(rec: &mut Record, loops: &Loops) {
+    let Some(n) = rec.chosen.loops else { return };
+    rec.settings.insert("override-kv".into(), toml::Value::String(format!("{}=int:{n}", loops.key)));
+    rec.sources.push(format!("override-kv: {n} loop{} of the {} it was trained for at most, chosen when pulled (the file's own is {})", if n == 1 { "" } else { "s" }, loops.max, loops.own));
 }
 
 /// The KV cache types offered when a model is pulled, with what each costs and gives.
@@ -403,6 +435,31 @@ mod tests {
         assert!(!in_place.settings.contains_key("ple"));
         assert_eq!(in_place.settings["offline"], toml::Value::Boolean(true));
         assert_eq!(in_place.settings["lazy-mode"], toml::Value::String("on".into()));
+    }
+
+    #[test]
+    fn a_looped_models_loop_count_is_read_from_its_file_and_chosen_up_to_its_most() {
+        use crate::gguf::Value;
+        let meta = |kv: &[(&str, i64)]| -> BTreeMap<String, Value> { kv.iter().map(|(k, v)| (k.to_string(), Value::Int(*v))).collect() };
+        // Nemotron-Labs Dory2.0's header.
+        let dory = Loops::of(&meta(&[("dory2.block_count", 52), ("dory2.num_loops", 4), ("dory2.loop_conditioning.max_loops", 4)])).unwrap();
+        assert_eq!(dory, Loops { key: "dory2.num_loops".into(), own: 4, max: 4 });
+        // A file that loads with fewer loops than it was trained for offers up to the most.
+        assert_eq!(Loops::of(&meta(&[("x.num_loops", 2), ("x.max_loops", 6)])).map(|l| (l.own, l.max)), Some((2, 6)));
+        // Without a stated most, the count it has is the most.
+        assert_eq!(Loops::of(&meta(&[("nanbeige.num_loops", 3)])).map(|l| l.max), Some(3));
+        // One loop, or no count at all, is a model that doesn't loop.
+        assert_eq!(Loops::of(&meta(&[("nanbeige.num_loops", 1)])), None);
+        assert_eq!(Loops::of(&meta(&[("qwen35moe.block_count", 40)])), None);
+
+        let mut rec = Record { chosen: Choices { loops: Some(2), ..Default::default() }, ..Default::default() };
+        use_loops(&mut rec, &dory);
+        assert_eq!(rec.settings["override-kv"], toml::Value::String("dory2.num_loops=int:2".into()));
+        let back: Records = toml::from_str(&toml::to_string_pretty(&Records { models: [("a/b:Q4".to_string(), rec)].into() }).unwrap()).unwrap();
+        assert_eq!(back.models["a/b:Q4"].chosen.loops, Some(2));
+        let mut none = Record::default();
+        use_loops(&mut none, &dory);
+        assert!(none.settings.is_empty());
     }
 
     #[test]
